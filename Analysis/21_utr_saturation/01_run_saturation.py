@@ -591,7 +591,8 @@ class SaturationRunner:
         return OutputShape(len(self.chromatin_tracks), len(self.celltypes), self.engine.celltype_hidden_dim)
 
     # -- per-shard ----------------------------------------------------------
-    def run_shard(self, store: ShardStore, progress: ProgressFile | None, desc: str) -> None:
+    def run_shard(self, store: ShardStore, progress: ProgressFile | None, desc: str) -> int:
+        """Score every variant the shard still lacks; returns how many that was."""
         lay = store.layout
         todo_total = int((store.valid & ~store.done).sum())
         with tqdm(total=todo_total, desc=desc, mininterval=60, unit="var") as pbar:
@@ -601,6 +602,7 @@ class SaturationRunner:
                 if len(rows) == 0 and store.ref_done[wr]:
                     continue
                 self._run_window(store, wr, rows, progress, pbar)
+        return todo_total
 
     # -- per-window ---------------------------------------------------------
     @torch.inference_mode()
@@ -874,16 +876,28 @@ def process_shard(
     """Create or resume one shard file and run every variant it still lacks."""
     layout = ShardLayout.build(plan, sid, runner.window_size)
     store = ShardStore.open_or_create(path, plan, sid, layout, fasta, runner.output_shape, attrs)
+    device = runner.engine.device
+    on_cuda = torch.device(device).type == "cuda"
+    if on_cuda:
+        torch.cuda.reset_peak_memory_stats(device)
     t0 = time.time()
     try:
         progress = progress_for(store) if progress_for is not None else None
-        runner.run_shard(store, progress, desc=f"shard {sid}")
+        n_scored = runner.run_shard(store, progress, desc=f"shard {sid}")
         complete = store.complete
     finally:
         store.close()
     if not complete:
         raise RuntimeError(f"Shard {sid} finished its loop but has unfinished variants")
-    logger.info(f"Shard {sid} done in {(time.time() - t0) / 3600:.2f} h -> {path}")
+    elapsed = time.time() - t0
+    peak = (
+        f", peak GPU memory {torch.cuda.max_memory_reserved(device) / 2**20:,.0f} MiB reserved"
+        f" ({torch.cuda.get_device_name(device)})" if on_cuda else ""
+    )
+    logger.info(
+        f"Shard {sid} done: {n_scored:,} variants in {elapsed / 3600:.2f} h "
+        f"({n_scored / max(elapsed, 1e-9):.2f} variants/s){peak} -> {path}"
+    )
 
 
 def main() -> None:
