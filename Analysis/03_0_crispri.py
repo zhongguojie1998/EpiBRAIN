@@ -22,6 +22,9 @@ from model.model_utils import setup_model
 from utils.config import load_config
 from utils.logging import BaseLogger
 
+sys.path.append(str(ROOT / "Analysis"))
+from epibrain_geometry import OutputGeometry
+
 
 def onehot_to_str(seq_onehot):
     """Convert one-hot encoded tensor (L x 4) to DNA string"""
@@ -270,6 +273,14 @@ def process_crispri_chunk(args):
             for i, (_, v) in enumerate(label_trial.items()):
                 labels[:, i] = v
 
+            # Output bin 0 starts crop_bp after the (unclamped) context start
+            geometry = OutputGeometry(
+                seq_len=int(ref_seq_onehot.shape[0]),
+                window_size=int(myconfig.data.preprocess.window_size),
+                n_window=int(pred_res_ref.shape[0]),
+            )
+            output_start = geometry.output_start_from_context(center_pos - myconfig.data.context_length // 2)
+
             with h5py.File(f"{save_base}/{name_base}.h5", "w") as f:
                 data_group = f.create_group("data")
                 data_group.create_dataset("label", data=labels, compression="gzip")
@@ -279,6 +290,9 @@ def process_crispri_chunk(args):
                 # Store coordinates (1-based inclusive)
                 f.attrs["context_start"] = real_start
                 f.attrs["context_end"] = real_end
+                f.attrs["output_start"] = output_start  # 0-based start of output bin 0
+                f.attrs["output_end"] = output_start + geometry.output_span
+                f.attrs["crop_bp"] = geometry.crop_bp
                 f.attrs["crispri_start"] = crispri_start  # 1-based inclusive
                 f.attrs["crispri_end"] = crispri_end  # 1-based inclusive
                 f.attrs["crispri_start_idx"] = crispri_start_idx

@@ -3,8 +3,17 @@
 Create BED file from DiffExpress data with exon annotations.
 """
 
-import pandas as pd
 import re
+import sys
+from pathlib import Path
+
+import pandas as pd
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))  # Analysis/
+from epibrain_geometry import OutputGeometry
+
+# EpiBRAIN models: 524,288 bp input, 16,320 x 32 bp centre-cropped output
+GEOMETRY = OutputGeometry(seq_len=524_288, window_size=32, n_window=16_320)
 
 
 def parse_exon_coordinates(exon_string):
@@ -47,28 +56,24 @@ def get_exon_range(exons):
     return chrom, min(all_positions), max(all_positions)
 
 
-def convert_exons_to_relative(exons, window_start, bin_size=32):
+def convert_exons_to_relative(exons, context_start, geometry=GEOMETRY):
     """
-    Convert exon coordinates to relative binned indices.
-    GTF/BED coordinates are kept as 1-based closed [start, end] (both inclusive).
-    For binning: relative_pos = coord - window_start gives 0 when at window start.
-    For 1-based inclusive intervals, we need to add 1 to the end for proper binning.
-    Returns list of relative bin index strings in Python 0-based indexing.
+    Convert exon coordinates to output-bin index ranges.
+
+    Exons are GTF 1-based closed [start, end]. `context_start` is the BED start
+    written for the region, which the interpretation scripts pass to the tokenizer
+    as the 0-based start of the model input. Output bin 0 starts crop_bp after it
+    (centre crop), so bins are counted from context_start + crop_bp.
+    Returns "bin_start-bin_end" strings (0-based, end exclusive).
     """
+    output_start = geometry.output_start_from_context(context_start)
+    bin_size = geometry.window_size
     relative_exons = []
-    for chrom, start, end in exons:
-        # Calculate relative positions from window start (1-based coords)
-        # If start == window_start, rel_start = 0 (first position in window)
-        rel_start = start - window_start
-        # For 1-based inclusive end, add 1 to convert to exclusive end for binning
-        rel_end = end - window_start + 1
-
-        # Convert to bins with Python 0-based indexing
-        # bin_start uses floor division
+    for _chrom, start, end in exons:
+        rel_start = (start - 1) - output_start  # 1-based start -> 0-based
+        rel_end = end - output_start  # 1-based inclusive end == 0-based exclusive end
         bin_start = rel_start // bin_size
-        # bin_end uses ceiling division (exclusive end in Python indexing)
         bin_end = -(-rel_end // bin_size)  # ceiling division
-
         relative_exons.append(f"{bin_start}-{bin_end}")
     return relative_exons
 
@@ -133,7 +138,7 @@ def create_bed_file(input_csv, output_bed, config_path, fai_path):
     skipped = 0
     processed = 0
 
-    window_half_size = 524288 // 2  # 262144
+    window_half_size = GEOMETRY.seq_len // 2  # 262144
 
     for idx, row in df.iterrows():
         gene = row['gene']

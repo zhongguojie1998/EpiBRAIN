@@ -64,6 +64,7 @@ from data.data_utils import STD_CHR, ModelSeq, annotate_unmap, get_labels, read_
 from data.tokenizer import FastaInterval, str_to_one_hot, one_hot_reverse_complement
 from model.model_utils import setup_model
 from utils.config import load_config
+from epibrain_geometry import OutputGeometry
 
 # Import pygene for GTF parsing
 try:
@@ -153,9 +154,10 @@ def _process_saturation_chunk(gpu_id, positions, chr, ref_seq_str, s_idx, start_
             # Calculate local window mask (within +-500bp)
             local_window_radius = 500
             n_windows = ref_pred.shape[0]
+            out_start = inference.geometry.output_start_from_context(window_start)
             window_centers = []
             for w_idx in range(n_windows):
-                window_center = window_start + w_idx * inference.window_size + inference.window_size // 2
+                window_center = out_start + w_idx * inference.window_size + inference.window_size // 2
                 window_centers.append(window_center)
 
             local_window_mask = np.array([abs(w_center - pos) <= local_window_radius
@@ -166,7 +168,7 @@ def _process_saturation_chunk(gpu_id, positions, chr, ref_seq_str, s_idx, start_
             if gene_exons is not None:
                 gene_window_mask = []
                 for w_idx in range(n_windows):
-                    window_start_pos = window_start + w_idx * inference.window_size
+                    window_start_pos = out_start + w_idx * inference.window_size
                     window_end_pos = window_start_pos + inference.window_size
 
                     overlaps_exon = False
@@ -324,6 +326,8 @@ class RegionInference:
         self.seq_len = self.cfg.data.context_length
         self.window_size = self.cfg.data.preprocess.window_size
         self.n_window = self.cfg.model.crop_param.bins_to_return
+        # Output bin 0 starts crop_bp after the context start (centre crop)
+        self.geometry = OutputGeometry.from_config(self.cfg)
 
         # Setup FASTA tokenizer (following 03_0_variant_effect.py)
         fasta_path = os.path.abspath(self.cfg.data.refer_genom)
@@ -953,9 +957,10 @@ class RegionInference:
                     # Each window has a center position
                     local_window_radius = 500  # bp
                     n_windows = ref_pred.shape[0]
+                    out_start = self.geometry.output_start_from_context(window_start)
                     window_centers = []
                     for w_idx in range(n_windows):
-                        window_center = window_start + w_idx * self.window_size + self.window_size // 2
+                        window_center = out_start + w_idx * self.window_size + self.window_size // 2
                         window_centers.append(window_center)
 
                     # Find windows within +-500bp of variant position
@@ -973,7 +978,7 @@ class RegionInference:
                     if gene_exons is not None:
                         gene_window_mask = []
                         for w_idx in range(n_windows):
-                            window_start_pos = window_start + w_idx * self.window_size
+                            window_start_pos = out_start + w_idx * self.window_size
                             window_end_pos = window_start_pos + self.window_size
 
                             # Check if this window overlaps with any exon
@@ -1357,7 +1362,8 @@ class RegionInference:
         Args:
             predictions: Numpy array (n_window, n_tracks) - should be in original scale
             chr: Chromosome
-            window_start: Start position of first window
+            window_start: Start of the model input window (context); bin 0 is placed
+                crop_bp after it, where the centre-cropped output begins
             track_names: List of track names
             output_dir: Output directory
             prefix: Prefix for output folder (pred, label, alt, diff)
@@ -1367,6 +1373,7 @@ class RegionInference:
         output_path.mkdir(parents=True, exist_ok=True)
 
         logger.info(f"Exporting {predictions.shape[1]} tracks to {output_path}")
+        out_start = self.geometry.output_start_from_context(window_start)
 
         # Get chromosome sizes (need this for bigwig)
         # Use a standard chromosome sizes file
@@ -1374,7 +1381,7 @@ class RegionInference:
         if not chrom_sizes_path.exists():
             # Create minimal chromosome sizes for this chromosome
             # This is a fallback - ideally use actual chromosome sizes file
-            chrom_sizes = {chr: window_start + predictions.shape[0] * self.window_size + 1000000}
+            chrom_sizes = {chr: out_start + predictions.shape[0] * self.window_size + 1000000}
         else:
             chrom_sizes = {}
             with open(chrom_sizes_path) as f:
@@ -1384,11 +1391,11 @@ class RegionInference:
                         chrom_sizes[parts[0]] = int(parts[1])
 
         # Precompute chromosome header size (shared across all tracks)
-        chr_size = chrom_sizes.get(chr, window_start + predictions.shape[0] * self.window_size + 1000000)
+        chr_size = chrom_sizes.get(chr, out_start + predictions.shape[0] * self.window_size + 1000000)
 
         # Precompute window coordinates once (identical for every track)
         n_windows = predictions.shape[0]
-        starts = [window_start + i * self.window_size for i in range(n_windows)]
+        starts = [out_start + i * self.window_size for i in range(n_windows)]
         ends = [s + self.window_size for s in starts]
         chroms = [chr] * n_windows
 

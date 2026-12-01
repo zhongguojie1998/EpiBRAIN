@@ -18,6 +18,8 @@ import h5py
 import numpy as np
 import pyBigWig
 
+from epibrain_geometry import output_start_from_attrs
+
 warnings.filterwarnings("ignore")
 
 
@@ -123,6 +125,9 @@ def main(input_h5, output_prefix, chrom, pool_width, track_index, track_name, la
 
         context_start = f.attrs["context_start"]
         context_end = f.attrs["context_end"]
+        # Bins cover the centre-cropped output, not the whole input window
+        output_start = output_start_from_attrs(f.attrs, pred_ref.shape[0], pool_width)
+        output_end = output_start + pred_ref.shape[0] * pool_width
         pos = f.attrs["pos"]
         ref = f.attrs["ref"]
         alt = f.attrs["alt"]
@@ -203,7 +208,7 @@ def main(input_h5, output_prefix, chrom, pool_width, track_index, track_name, la
             # Sanitize track name for filename
             safe_track_name = track_name_str.replace('/', '_').replace(':', '_')
             bw_file = f"{output_prefix}_{safe_track_name}_{data_type}.bw"
-            create_bigwig_track(bw_file, chrom, context_start, context_end, track_data, pool_width)
+            create_bigwig_track(bw_file, chrom, output_start, output_end, track_data, pool_width)
             total_files += 1
 
             # Print statistics

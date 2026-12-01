@@ -40,6 +40,7 @@ warnings.filterwarnings("ignore")
 from data.tokenizer import FastaInterval, one_hot_reverse_complement
 from model.model_utils import setup_model
 from utils.config import load_config
+from epibrain_geometry import OutputGeometry
 
 logging.basicConfig(
     level=logging.INFO,
@@ -85,6 +86,8 @@ class EmbeddingExtractor:
         self.seq_len = self.cfg.data.context_length
         self.window_size = self.cfg.data.preprocess.window_size
         self.n_window = self.cfg.model.crop_param.bins_to_return
+        # Output bin 0 starts crop_bp after the context start (centre crop)
+        self.geometry = OutputGeometry.from_config(self.cfg)
 
         # Derive C and H from model config
         self.celltype_num = self.cfg.model.output_heads.regression.celltype_num
@@ -181,7 +184,6 @@ class EmbeddingExtractor:
             return_rela_idx=True,
         )
         seq_onehot = token_dict["one_hot"]   # [L, 4]
-        real_start, _ = token_dict["real_region"]
 
         with torch.no_grad():
             seq_fwd = seq_onehot.unsqueeze(0).permute(0, 2, 1).to(self.device)  # [1, 4, L]
@@ -205,19 +207,7 @@ class EmbeddingExtractor:
             # [n_window, H] for this celltype
             emb_np = emb_combined[0, :, celltype_idx, :].cpu().float().numpy()
 
-        # Compute overlapping bins
-        bin_start = (start - real_start) // self.window_size
-        bin_end = (end - real_start + self.window_size - 1) // self.window_size
-        bin_start = max(0, bin_start)
-        bin_end = min(self.n_window, bin_end)
-
-        if bin_start >= bin_end:
-            # cCRE center is outside cropped window — return single bin at center
-            center_bin = (center_pos - real_start) // self.window_size
-            center_bin = max(0, min(self.n_window - 1, center_bin))
-            bin_start = center_bin
-            bin_end = center_bin + 1
-
+        bin_start, bin_end = self._overlap_bins(start, end, center_pos)
         return emb_np[bin_start:bin_end], bin_start, bin_end
 
     def get_ccre_embedding_all(
@@ -245,7 +235,6 @@ class EmbeddingExtractor:
             return_rela_idx=True,
         )
         seq_onehot = token_dict["one_hot"]   # [L, 4]
-        real_start, _ = token_dict["real_region"]
 
         with torch.no_grad():
             seq_fwd = seq_onehot.unsqueeze(0).permute(0, 2, 1).to(self.device)  # [1, 4, L]
@@ -266,19 +255,22 @@ class EmbeddingExtractor:
             # [n_window, C, H] — all cell types
             emb_np = emb_combined[0, :, :, :].cpu().float().numpy()
 
-        # Compute overlapping bins
-        bin_start = (start - real_start) // self.window_size
-        bin_end = (end - real_start + self.window_size - 1) // self.window_size
-        bin_start = max(0, bin_start)
-        bin_end = min(self.n_window, bin_end)
-
-        if bin_start >= bin_end:
-            center_bin = (center_pos - real_start) // self.window_size
-            center_bin = max(0, min(self.n_window - 1, center_bin))
-            bin_start = center_bin
-            bin_end = center_bin + 1
-
+        bin_start, bin_end = self._overlap_bins(start, end, center_pos)
         return emb_np[bin_start:bin_end], bin_start, bin_end
+
+    def _overlap_bins(self, start: int, end: int, center_pos: int) -> tuple[int, int]:
+        """
+        Half-open output-bin range overlapping [start, end) for a window centred on
+        center_pos. Bin 0 starts crop_bp after the (unclamped) context start; a region
+        outside the output falls back to the single bin holding its centre.
+        """
+        out_start = self.geometry.output_start(center_pos)
+        bin_start = max(0, (start - out_start) // self.window_size)
+        bin_end = min(self.n_window, (end - out_start + self.window_size - 1) // self.window_size)
+        if bin_start >= bin_end:
+            center_bin = max(0, min(self.n_window - 1, (center_pos - out_start) // self.window_size))
+            return center_bin, center_bin + 1
+        return bin_start, bin_end
 
 
 def _sanitize_celltype_name(name: str) -> str:

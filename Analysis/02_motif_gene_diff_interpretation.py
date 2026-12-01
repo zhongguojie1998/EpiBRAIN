@@ -45,6 +45,7 @@ from data.tokenizer import FastaInterval, str_to_one_hot
 from model.model_utils import setup_model
 from utils.config import load_config
 from utils.logging import BaseLogger
+from epibrain_geometry import OutputGeometry
 
 # Import attribution methods from other scripts
 sys.path.append(str(ROOT / "Analysis"))
@@ -90,14 +91,14 @@ def parse_bin_range(bin_range_str):
     return np.array(bins)
 
 
-def calculate_bin_range(start, end, real_start, window_size, n_window):
+def calculate_bin_range(start, end, output_start, window_size, n_window):
     """
-    Calculate bin range for a genomic region.
+    Calculate output-bin range for a genomic region.
 
     Args:
         start: Region start position
         end: Region end position
-        real_start: Start position of the context window
+        output_start: Genomic start of output bin 0 (context start + centre crop)
         window_size: Size of each bin
         n_window: Total number of bins
 
@@ -105,7 +106,7 @@ def calculate_bin_range(start, end, real_start, window_size, n_window):
         numpy array of bin indices
     """
     # Calculate which bins overlap the region
-    bin_starts = np.arange(real_start, real_start + n_window * window_size, window_size)
+    bin_starts = np.arange(output_start, output_start + n_window * window_size, window_size)
     bin_ends = bin_starts + window_size
 
     # Find bins that overlap with [start, end)
@@ -209,11 +210,12 @@ def get_gene_exon_regions(gene_name, gtf_file, window_size, n_window, context_le
     region_end = region_start + context_length
 
     logger.info(f"  Context window: {gene_obj.chrom}:{region_start}-{region_end}")
+    output_start = OutputGeometry(context_length, window_size, n_window).output_start_from_context(region_start)
 
     # Calculate bin ranges for all exons within this context window
     all_bin_indices = set()
     for i, (exon_start, exon_end) in enumerate(exons):
-        bin_indices = calculate_bin_range(exon_start, exon_end, region_start, window_size, n_window)
+        bin_indices = calculate_bin_range(exon_start, exon_end, output_start, window_size, n_window)
         all_bin_indices.update(bin_indices)
         logger.info(f"    Exon {i+1}: {gene_obj.chrom}:{exon_start}-{exon_end} "
                    f"-> bins {list(bin_indices)}")
@@ -282,7 +284,8 @@ def get_aggregation_regions(aggregation_region, window_size, n_window, context_l
     logger.info(f"  Context window: {chrom}:{region_start}-{region_end}")
 
     # Calculate bin range for the aggregation region
-    bin_indices = calculate_bin_range(agg_start, agg_end, region_start, window_size, n_window)
+    output_start = OutputGeometry(context_length, window_size, n_window).output_start_from_context(region_start)
+    bin_indices = calculate_bin_range(agg_start, agg_end, output_start, window_size, n_window)
     bin_range_str = format_bin_range(np.array(sorted(bin_indices)))
 
     logger.info(f"  Aggregation region {chrom}:{agg_start}-{agg_end} -> bins {bin_range_str} ({len(bin_indices)} bins)")

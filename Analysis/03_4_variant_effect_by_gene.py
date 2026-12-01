@@ -33,6 +33,7 @@ warnings.filterwarnings("ignore")
 # Import pygene for GTF parsing
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import pygene
+from epibrain_geometry import output_start_from_attrs
 
 
 def untransform_predictions(data, label_meta=None, scale=1.0, clip_soft=48.0, sum_stat="sum_three_quarter"):
@@ -170,8 +171,8 @@ def aggregate_exons_from_prediction(prediction, exon_intervals, context_start, c
     Args:
         prediction: Prediction array (n_bins, n_trials)
         exon_intervals: List of (start, end) tuples for exons (genomic coordinates)
-        context_start: Start position of prediction context in genomic coordinates
-        context_end: End position of prediction context in genomic coordinates
+        context_start: Genomic start of output bin 0 (not the model input start)
+        context_end: Genomic end of the last output bin
         pool_width: Width of each prediction bin in bp
 
     Returns:
@@ -234,8 +235,9 @@ def process_variant_by_gene(variant_h5_path, gtf, genes_pr, label_meta, pool_wid
     with h5py.File(variant_h5_path, 'r') as f:
         pred_ref = f['data']['pred_wt'][:]  # (n_bins, n_trials)
         pred_alt = f['data']['pred_alt'][:]  # (n_bins, n_trials)
-        context_start = f.attrs['context_start']
-        context_end = f.attrs['context_end']
+        # Predictions cover the centre-cropped output, not the whole input window
+        context_start = output_start_from_attrs(f.attrs, pred_ref.shape[0], pool_width)
+        context_end = context_start + pred_ref.shape[0] * pool_width
         chr_name = str(variant_h5_path).split('/')[-1].split('_')[0]  # Extract chr from filename
         pos = f.attrs['pos']
         ref = f.attrs['ref']

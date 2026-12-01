@@ -25,6 +25,9 @@ from model.model_utils import setup_model
 from utils.config import load_config
 from utils.logging import BaseLogger
 
+sys.path.append(str(ROOT / "Analysis"))
+from epibrain_geometry import OutputGeometry
+
 
 class ModelPackage:
     """Container class for loading pre-packaged Borzoi models."""
@@ -52,17 +55,17 @@ def onehot_to_str(seq_onehot):
     return seq_str
 
 
-def create_coord_conversion_df(real_start, real_end, variant_pos, ref_len, alt_len, bin_size=32):
+def create_coord_conversion_df(output_start, n_window, variant_pos, ref_len, alt_len, bin_size=32):
     """
-    Create coordinate conversion dataframe for mapping genomic coordinates to bin indices.
-
-    For MNVs (insertions/deletions), the mutant sequence has different length than WT,
-    so we need to track how genomic coordinates map to bins in both sequences.
+    Map every genomic position covered by the model output to its output bin in the
+    WT and MUT predictions.
 
     Parameters:
     -----------
-    real_start, real_end : int
-        Genomic coordinates of the context sequence
+    output_start : int
+        0-based genomic start of output bin 0 (context start + centre crop)
+    n_window : int
+        Number of output bins
     variant_pos : int
         1-indexed genomic position of the variant (VCF POS)
     ref_len, alt_len : int
@@ -72,52 +75,31 @@ def create_coord_conversion_df(real_start, real_end, variant_pos, ref_len, alt_l
 
     Returns:
     --------
-    pd.DataFrame with columns ['wt_bin_idx', 'mut_bin_idx'] indexed by genomic coordinates
+    pd.DataFrame indexed by 0-based genomic coordinate over the output span, with
+    'wt_bin_idx' (int32) and 'mut_bin_idx' (float; NaN where the position falls
+    outside the MUT output). The MUT input keeps the WT start, so positions upstream
+    of the variant share WT bins, positions downstream shift by alt_len - ref_len,
+    and deleted bases map to the variant's bin.
     """
     length_diff = alt_len - ref_len  # positive = insertion, negative = deletion
+    span = n_window * bin_size
+    coords = np.arange(output_start, output_start + span, dtype=np.int64)
+    rel = coords - output_start
 
-    # Variant's 0-indexed position in the sequence
-    var_seq_pos = variant_pos - 1 - real_start  # convert 1-indexed VCF pos to 0-indexed seq pos
-    var_bin = var_seq_pos // bin_size
+    var0 = variant_pos - 1  # 0-based first REF base
+    var_rel = var0 - output_start
+    offset = coords - var0
+    in_ref = (offset >= 0) & (offset < ref_len)
+    deleted = in_ref & (offset >= alt_len)
 
-    coords = np.arange(real_start, real_end)
-    n_coords = len(coords)
-
-    # WT bin indices - straightforward
-    wt_bin_idx = (coords - real_start) // bin_size
-
-    # MUT bin indices - need to account for length difference
-    mut_bin_idx = np.zeros(n_coords, dtype=np.int32)
-
-    for i, coord in enumerate(coords):
-        seq_pos = coord - real_start
-
-        if coord < variant_pos:
-            # Before variant - same as WT
-            mut_bin_idx[i] = seq_pos // bin_size
-        elif coord < variant_pos + ref_len:
-            # Within ref region
-            if length_diff < 0:  # deletion
-                offset = coord - variant_pos
-                if offset < alt_len:
-                    # Position still exists in alt
-                    mut_seq_pos = var_seq_pos + offset
-                    mut_bin_idx[i] = mut_seq_pos // bin_size
-                else:
-                    # Position is deleted - map to variant bin
-                    mut_bin_idx[i] = var_bin
-            else:  # insertion or SNP
-                offset = coord - variant_pos
-                mut_seq_pos = var_seq_pos + offset
-                mut_bin_idx[i] = mut_seq_pos // bin_size
-        else:
-            # After ref region - shifted by length_diff
-            mut_seq_pos = seq_pos + length_diff
-            mut_bin_idx[i] = mut_seq_pos // bin_size
+    mut_rel = np.where(coords >= var0 + ref_len, rel + length_diff, rel).astype(np.int64)
+    mut_rel = np.where(deleted, var_rel, mut_rel)
+    mut_bin_idx = (mut_rel // bin_size).astype(np.float64)
+    mut_bin_idx[(mut_rel < 0) | (mut_rel >= span)] = np.nan
 
     return pd.DataFrame({
-        'wt_bin_idx': wt_bin_idx.astype(np.int32),
-        'mut_bin_idx': mut_bin_idx
+        'wt_bin_idx': (rel // bin_size).astype(np.int32),
+        'mut_bin_idx': mut_bin_idx,
     }, index=coords)
 
 
@@ -385,39 +367,16 @@ def process_vcf_chunk(args):
                 except Exception as e:
                     logger.warning(f"Failed to get labels for {name_base}: {type(e).__name__}: {str(e)}. Skipping labels output.")
 
-            # Create coordinate conversion dataframe for mapping genomic coords to bin indices
-            coord_conv_df = create_coord_conversion_df(
-                real_start, real_end, pos, ref_len, alt_len,
-                bin_size=myconfig.data.preprocess.window_size
-            )
-
-            # Adjust coord_conv_df based on sequence length changes
+            # Output bin 0 starts crop_bp after input index 0, which sits at genomic
+            # position (pos - 1) - s_idx (negative when the input is left-padded).
             bin_size = myconfig.data.preprocess.window_size
-            if ref_len > alt_len:
-                # For deletions: add additional rows for the appended sequence
-                length_diff = ref_len - alt_len
-                additional_coords = np.arange(real_end, real_end + length_diff)
-                # Calculate bin indices for the additional coordinates
-                # These are appended to the end of both wt and mut sequences
-                # wt_bin_idx: these coordinates are beyond the original wt context, so set to NaN
-                # mut_bin_idx: these map to the appended sequence positions
-                additional_wt_bin_idx = np.full(length_diff, np.nan)
-                # The appended sequence starts at position (real_end - real_start) in the original context
-                # but in mut_seq it's at the end after the deletion shift
-                base_mut_pos = (real_end - real_start) - length_diff  # account for deletion shift
-                additional_mut_bin_idx = np.array([(base_mut_pos + i) // bin_size for i in range(length_diff)])
-                additional_df = pd.DataFrame({
-                    'wt_bin_idx': additional_wt_bin_idx,
-                    'mut_bin_idx': additional_mut_bin_idx
-                }, index=additional_coords)
-                coord_conv_df = pd.concat([coord_conv_df, additional_df])
-            elif alt_len > ref_len:
-                # For insertions: set mut_bin_idx to NaN for the tail coordinates
-                # that no longer have corresponding positions in mut_seq (we truncated the tail)
-                length_diff = alt_len - ref_len
-                # The last length_diff coordinates in the original context are truncated in mut_seq
-                tail_coords = coord_conv_df.index[-length_diff:]
-                coord_conv_df.loc[tail_coords, 'mut_bin_idx'] = np.nan
+            geometry = OutputGeometry(
+                seq_len=int(wt_seq_onehot.shape[0]), window_size=int(bin_size), n_window=int(pred_res_wt.shape[0])
+            )
+            output_start = geometry.output_start_from_context((pos - 1) - s_idx)
+            coord_conv_df = create_coord_conversion_df(
+                output_start, geometry.n_window, pos, ref_len, alt_len, bin_size=bin_size
+            )
 
             with h5py.File(f"{save_base}/{name_base}.h5", "w") as f:
                 data_group = f.create_group("data")
@@ -427,7 +386,7 @@ def process_vcf_chunk(args):
                 data_group.create_dataset("pred_alt", data=pred_res_mut, compression="gzip")
 
                 # Store coordinate conversion dataframe
-                # Index: genomic coordinates (real_start to real_end)
+                # Index: genomic coordinates covered by the output bins
                 # wt_bin_idx: bin index in WT sequence predictions
                 # mut_bin_idx: bin index in MUT sequence predictions (accounts for indels)
                 coord_group = f.create_group("coord_conversion")
@@ -437,6 +396,9 @@ def process_vcf_chunk(args):
 
                 f.attrs["context_start"] = real_start
                 f.attrs["context_end"] = real_end
+                f.attrs["output_start"] = output_start
+                f.attrs["output_end"] = output_start + geometry.output_span
+                f.attrs["crop_bp"] = geometry.crop_bp
                 f.attrs["ref"] = ref
                 f.attrs["alt"] = alt
                 f.attrs["pos"] = pos

@@ -21,6 +21,8 @@ import pyBigWig
 from joblib import Parallel, delayed
 from tqdm import tqdm
 
+from epibrain_geometry import output_start_from_attrs
+
 warnings.filterwarnings("ignore")
 
 
@@ -89,8 +91,9 @@ def process_single_variant(variant_info, variant_dir, output_dir, pool_width, tr
             pred_ref = f["data"]["pred_wt"][:]  # (n_bins, n_trials)
             pred_alt = f["data"]["pred_alt"][:]  # (n_bins, n_trials)
 
-            context_start = f.attrs["context_start"]
-            context_end = f.attrs["context_end"]
+            # Bins cover the centre-cropped output, not the whole input window
+            output_start = output_start_from_attrs(f.attrs, pred_ref.shape[0], pool_width)
+            output_end = output_start + pred_ref.shape[0] * pool_width
 
         # Create output directory for this variant
         variant_output_dir = f"{output_dir}/{variant_name}"
@@ -116,7 +119,7 @@ def process_single_variant(variant_info, variant_dir, output_dir, pool_width, tr
                 # Sanitize track name for filename
                 safe_track_name = track_name_str.replace('/', '_').replace(':', '_')
                 bw_file = f"{variant_output_dir}/{variant_name}_{safe_track_name}_{data_type}.bw"
-                create_bigwig_track(bw_file, chr_name, context_start, context_end, track_data, pool_width)
+                create_bigwig_track(bw_file, chr_name, output_start, output_end, track_data, pool_width)
 
         return True
 

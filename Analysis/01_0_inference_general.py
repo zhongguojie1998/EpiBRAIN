@@ -30,6 +30,9 @@ default the forward and reverse-complement passes are averaged (--strand both);
 both tracks and embeddings. Reverse-strand output is always flipped back into
 forward-strand bin order.
 
+Output bin 0 starts crop_bp (1,024 bp) after the context start: the model returns
+the central bins_to_return x window_size bp (see Analysis/epibrain_engine.py).
+
 Usage:
     # all tracks of one region as bigwigs (pyGenomeTracks / IGV), default model
     python Analysis/01_0_inference_general.py \
@@ -69,9 +72,6 @@ import h5py
 import numpy as np
 import pandas as pd
 import pyBigWig
-import torch
-import yaml
-from omegaconf import DictConfig, OmegaConf
 from tqdm import tqdm
 
 ROOT = Path(__file__).parent.parent
@@ -80,26 +80,21 @@ sys.path.append(str(ROOT / "Analysis"))
 os.chdir(ROOT)
 warnings.filterwarnings("ignore")
 
-from data.tokenizer import FastaInterval, one_hot_reverse_complement  # noqa: E402
-from model.model_utils import setup_model  # noqa: E402
-from utils.config import load_config  # noqa: E402
+from epibrain_engine import (  # noqa: E402
+    ALT_CHK,
+    ALT_EXP_NAME,
+    DEFAULT_CHK,
+    DEFAULT_EXP_NAME,
+    STRAND_BOTH,
+    STRAND_CHOICES,
+    EpiBrainEngine,
+)
+from epibrain_engine import resolve_model_paths as _resolve_model_paths  # noqa: E402
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(levelname)s - %(message)s")
 logger = logging.getLogger(__name__)
 
 DEFAULT_CHROM_SIZE = 300_000_000
-
-STRAND_BOTH = "both"
-STRAND_FORWARD = "forward"
-STRAND_REVERSE = "reverse"
-STRAND_CHOICES = (STRAND_BOTH, STRAND_FORWARD, STRAND_REVERSE)
-
-# Default model: full atlas fine-tune. Alternative (basal ganglia only):
-#   --exp_name full_finetune_original_loss_celltype_head_dim8_linear --chk 20
-DEFAULT_EXP_NAME = "full_finetune_original_loss_celltype_head_dim8_linear_full_atlas"
-DEFAULT_CHK = "17"
-ALT_EXP_NAME = "full_finetune_original_loss_celltype_head_dim8_linear"
-ALT_CHK = "20"
 
 
 # ---------------------------------------------------------------------------
@@ -177,9 +172,9 @@ def load_bed(bed_path: Path, known_celltypes: set[str]) -> tuple[list[Interval],
 # ---------------------------------------------------------------------------
 # Inference engine
 # ---------------------------------------------------------------------------
-class GeneralInference:
+class GeneralInference(EpiBrainEngine):
     """
-    Runs one forward pass per interval and exposes both the regression-head
+    One strand-averaged forward pass per interval; exposes the regression-head
     predictions and the shared cell-type embeddings from that same pass.
     """
 
@@ -192,185 +187,16 @@ class GeneralInference:
         want_embedding: bool = False,
         untransform: bool = True,
     ) -> None:
-        self.device = device
+        super().__init__(
+            checkpoint_path=checkpoint_path,
+            config_path=config_path,
+            device=device,
+            want_embedding=want_embedding,
+            untransform=untransform,
+            require_label_meta=untransform or want_embedding,
+        )
         self.want_tracks = want_tracks
-        self.want_embedding = want_embedding
-        self.untransform = untransform
 
-        self.cfg = self._load_config(config_path)
-        if hasattr(self.cfg.model, "use_compile"):
-            self.cfg.model.use_compile = False
-
-        logger.info(f"Loading model from {checkpoint_path}")
-        checkpoint = torch.load(checkpoint_path, map_location="cpu")
-        self.model = setup_model(self.cfg, logger, checkpoint=checkpoint)
-        del checkpoint
-        self.model.to(device)
-        self.model.eval()
-
-        self.seq_len: int = int(self.cfg.data.context_length)
-        self.window_size: int = int(self.cfg.data.preprocess.window_size)
-        self.n_window: int = int(self.cfg.model.crop_param.bins_to_return)
-        self.celltype_num: int = int(self.cfg.model.output_heads.regression.celltype_num)
-        self.celltype_hidden_dim: int = int(self.cfg.model.output_heads.celltype_hidden_dim)
-
-        fasta_path = os.path.abspath(self.cfg.data.refer_genom)
-        logger.info(f"Loading FASTA from {fasta_path}")
-        self.fasta = FastaInterval(fasta_file=fasta_path, context_length=self.seq_len)
-        self.chrom_sizes = self._load_chrom_sizes(fasta_path)
-
-        self._load_label_meta()
-        self.rc_orig_index, self.rc_swap_index = self._build_rc_swap_index()
-
-        self._emb_holder: dict[str, torch.Tensor] = {}
-        if self.want_embedding:
-            self._register_embedding_hook()
-
-        logger.info(
-            f"Ready. seq_len={self.seq_len}, window_size={self.window_size}, "
-            f"n_window={self.n_window}, n_tracks={len(self.label_names)}, "
-            f"C={self.celltype_num}, H={self.celltype_hidden_dim}"
-        )
-
-    # -- setup ------------------------------------------------------------
-    @staticmethod
-    def _load_config(config_path: str) -> DictConfig:
-        path = Path(config_path)
-        if path.is_file() and path.suffix in (".yaml", ".yml"):
-            logger.info(f"Loading saved config from: {path}")
-            with open(path, "r") as fh:
-                return OmegaConf.create(yaml.safe_load(fh))
-        logger.info(f"Loading config using Hydra from: {path}")
-        return load_config(path)
-
-    @staticmethod
-    def _load_chrom_sizes(fasta_path: str) -> dict[str, int]:
-        """Chromosome sizes from the FASTA .fai index (needed for bigwig headers)."""
-        fai = Path(f"{fasta_path}.fai")
-        if not fai.exists():
-            logger.warning(f"{fai} not found; bigwig headers fall back to {DEFAULT_CHROM_SIZE}")
-            return {}
-        sizes: dict[str, int] = {}
-        with open(fai, "r") as fh:
-            for line in fh:
-                parts = line.split("\t")
-                if len(parts) >= 2:
-                    sizes[parts[0]] = int(parts[1])
-        return sizes
-
-    def _load_label_meta(self) -> None:
-        """Track names, output-dim mapping and cell-type order from regression_label_meta.csv."""
-        meta_path = Path(self.cfg.logging.log_dir) / "regression_label_meta.csv"
-        if not meta_path.exists():
-            if self.untransform or self.want_embedding:
-                raise FileNotFoundError(
-                    f"regression_label_meta.csv not found at {meta_path}; "
-                    "required for untransform and for embedding cell-type names "
-                    "(pass --no_untransform for raw track values)"
-                )
-            logger.warning(f"{meta_path} not found; using generic track names")
-            n_tracks = int(self.cfg.model.output_heads.regression.track_num)
-            self.label_meta = None
-            self.label_names = [f"track_{i}" for i in range(n_tracks)]
-            self.dim_index = np.arange(n_tracks, dtype=np.int64)
-            self.celltypes_ordered = []
-            self.celltype_to_idx = {}
-            return
-
-        logger.info(f"Loading label metadata from {meta_path}")
-        meta = pd.read_csv(meta_path)
-        self.label_meta = meta
-        self.label_names = meta["trial"].tolist()
-        self.dim_index = meta["dim"].to_numpy(dtype=np.int64)
-        self.celltypes_ordered = meta.sort_values("dim")["cell_type"].drop_duplicates().tolist()
-        self.celltype_to_idx = {ct: i for i, ct in enumerate(self.celltypes_ordered)}
-        logger.info(
-            f"{len(self.label_names)} tracks, {len(self.celltypes_ordered)} cell types"
-        )
-
-    def _build_rc_swap_index(self) -> tuple[np.ndarray | None, np.ndarray | None]:
-        """RNAplus/RNAminus track pairing, applied after flipping the RC prediction."""
-        meta = self.label_meta
-        if meta is None or "modality" not in meta.columns:
-            return None, None
-        if not {"RNAplus", "RNAminus"}.issubset(set(meta["modality"].values)):
-            return None, None
-
-        by_ct = "cell_type" in meta.columns
-        swap: list[int] = []
-        for _, row in meta.iterrows():
-            partner = {"RNAplus": "RNAminus", "RNAminus": "RNAplus"}.get(row["modality"])
-            if partner is None:
-                swap.append(int(row["dim"]))
-                continue
-            match = meta[meta["modality"] == partner]
-            if by_ct:
-                match = match[match["cell_type"] == row["cell_type"]]
-            swap.append(int(match.iloc[0]["dim"]) if len(match) else int(row["dim"]))
-
-        logger.info("Built reverse complement swap index for RNAplus/RNAminus tracks")
-        return meta["dim"].to_numpy(dtype=np.int64), np.array(swap, dtype=np.int64)
-
-    def _register_embedding_hook(self) -> None:
-        """Capture prediction_head.shared_cell_encoder output: [B, L, C*H]."""
-        if hasattr(self.model, "base_model") and hasattr(self.model.base_model, "model"):
-            pred_head = self.model.base_model.model.prediction_head
-        else:
-            pred_head = self.model.prediction_head
-
-        if pred_head.shared_cell_encoder is None:
-            raise RuntimeError("Model does not use shared_cell_encoder (use_cell_encoder=False)")
-
-        def _hook(_module, _inp, out: torch.Tensor) -> None:
-            self._emb_holder["value"] = out
-
-        pred_head.shared_cell_encoder.register_forward_hook(_hook)
-        logger.info("Registered forward hook on shared_cell_encoder")
-
-    # -- untransform ------------------------------------------------------
-    def _untransform_track(self, values: np.ndarray, track_name: str) -> np.ndarray:
-        """Undo scale / soft-clip / power transform for a single track."""
-        if self.label_meta is None:
-            return values
-        rows = self.label_meta[self.label_meta["trial"] == track_name]
-        if len(rows) == 0:
-            logger.warning(f"Track {track_name} missing from label metadata; left raw")
-            return values
-
-        row = rows.iloc[0]
-        scale = row.get("scale", 1.0)
-        clip_soft = row.get("clip_soft", 48.0)
-        sum_stat = row.get("sum_stat", "sum_three_quarter")
-
-        out = values.copy()
-        if scale != 1.0:
-            out = out / scale
-        if clip_soft is not None and not pd.isna(clip_soft):
-            mask = out > clip_soft
-            out[mask] = (clip_soft - 1) + (out[mask] - (clip_soft - 1)) ** 2
-        if sum_stat == "sum_three_quarter":
-            out = out ** (4.0 / 3.0)
-        elif sum_stat in ("sum_sqrt", "mean_sqrt", "avg_sqrt"):
-            out = (out + 1) ** 2 - 1
-        elif sum_stat not in ("sum", "mean", "avg"):
-            logger.warning(f"Unknown sum_stat '{sum_stat}' for {track_name}; no power transform")
-        return out
-
-    def _untransform_all(self, pred_dim: np.ndarray) -> np.ndarray:
-        """
-        Untransform in model-output (dim) space, then reorder columns so that
-        column j corresponds to self.label_names[j].
-        """
-        out = pred_dim.copy()
-        if self.untransform and self.label_meta is not None:
-            for name, dim in zip(self.label_names, self.dim_index):
-                out[:, dim] = self._untransform_track(out[:, dim], name)
-                # Parity with 01_0_quick_inference_bigwig.py: BasalGanglia ATAC is x100
-                if name.startswith("BasalGanglia-") and "ATAC" in name:
-                    out[:, dim] = out[:, dim] * 100
-        return out[:, self.dim_index]
-
-    # -- inference --------------------------------------------------------
     def predict(self, interval: Interval, strand: str = STRAND_BOTH) -> WindowResult:
         """
         Center `interval` in a seq_len window and run the model.
@@ -380,81 +206,22 @@ class GeneralInference:
             'forward' forward strand only, one pass
             'reverse' reverse-complement strand only, one pass
 
-        Reverse-strand outputs are always flipped back into forward-strand bin
-        order (and RNAplus/RNAminus tracks swapped), so every mode returns
-        arrays on the same coordinate system.
+        Reverse-strand outputs are flipped back into forward-strand bin order (and
+        RNAplus/RNAminus tracks swapped), so every mode returns arrays on the same
+        coordinate system. window_start is the genomic start of output bin 0.
         """
-        if strand not in STRAND_CHOICES:
-            raise ValueError(f"Unknown strand '{strand}'. Expected one of {STRAND_CHOICES}")
+        seq_onehot, _ = self.fetch_context(interval.chrom, interval.center)
+        pred_t, emb_t = self.forward(seq_onehot.unsqueeze(0).to(self.device), strand=strand)
 
-        token_dict = self.fasta(
-            chr_name=interval.chrom,
-            start=interval.center - self.seq_len // 2,
-            end=interval.center + self.seq_len // 2,
-            return_augs=False,
-            return_rela_idx=True,
+        pred = self.to_label_order(pred_t[0]).cpu().numpy() if self.want_tracks else None
+        emb = emb_t[0].cpu().numpy() if emb_t is not None else None
+        out_start = self.geometry.output_start(interval.center)
+        return WindowResult(
+            window_start=out_start,
+            window_end=out_start + self.geometry.output_span,
+            pred=pred,
+            emb=emb,
         )
-        seq_onehot = token_dict["one_hot"]  # [L, 4]
-        real_start, real_end = token_dict["real_region"]
-
-        with torch.no_grad():
-            passes: list[tuple[np.ndarray | None, np.ndarray | None]] = []
-            if strand in (STRAND_BOTH, STRAND_FORWARD):
-                passes.append(self._run_strand(seq_onehot, reverse=False))
-            if strand in (STRAND_BOTH, STRAND_REVERSE):
-                passes.append(self._run_strand(seq_onehot, reverse=True))
-
-        pred = self._mean([p for p, _ in passes])
-        emb = self._mean([e for _, e in passes])
-        if pred is not None:
-            pred = self._untransform_all(pred)
-        return WindowResult(window_start=real_start, window_end=real_end, pred=pred, emb=emb)
-
-    def _run_strand(
-        self, seq_onehot: torch.Tensor, reverse: bool
-    ) -> tuple[np.ndarray | None, np.ndarray | None]:
-        """
-        One forward pass through the model.
-
-        Returns (pred [n_window, n_tracks] in dim order, emb [n_window, C, H]),
-        each None when not requested. Reverse-complement outputs are flipped
-        back to forward-strand bin order before returning.
-        """
-        seq = one_hot_reverse_complement(seq_onehot) if reverse else seq_onehot
-        seq = seq.unsqueeze(0).permute(0, 2, 1).to(self.device)
-        out = self.model(seq, "regression")
-
-        pred: np.ndarray | None = None
-        if self.want_tracks:
-            pred = out.detach().cpu().numpy().squeeze(0)
-            if reverse:
-                pred = np.flip(pred, axis=0).copy()
-                if self.rc_swap_index is not None:
-                    pred[:, self.rc_orig_index] = pred[:, self.rc_swap_index]
-
-        emb: np.ndarray | None = None
-        if self.want_embedding:
-            emb = self._read_emb_hook()
-            if reverse:
-                emb = np.flip(emb, axis=0).copy()
-
-        return pred, emb
-
-    @staticmethod
-    def _mean(arrays: list[np.ndarray | None]) -> np.ndarray | None:
-        """Element-wise mean of the requested strand passes; None when unrequested."""
-        present = [a for a in arrays if a is not None]
-        if not present:
-            return None
-        if len(present) == 1:
-            return present[0]
-        return sum(present) / len(present)
-
-    def _read_emb_hook(self) -> np.ndarray:
-        """Reshape the captured [1, n_window, C*H] activation to [n_window, C, H]."""
-        raw = self._emb_holder["value"]
-        emb = raw.view(1, self.n_window, self.celltype_num, self.celltype_hidden_dim)
-        return emb[0].detach().cpu().float().numpy()
 
     def overlap_bins(self, interval: Interval, window_start: int) -> tuple[int, int]:
         """Half-open bin range of `interval` inside the cropped window."""
@@ -686,19 +453,17 @@ def _sanitize(name: str) -> str:
 # ---------------------------------------------------------------------------
 def resolve_model_paths(args: argparse.Namespace) -> tuple[str, str]:
     """Checkpoint/config from --checkpoint+--config or --exp_name+--chk."""
-    if args.checkpoint:
-        config_path = args.config or str(ROOT / "Model" / "config.yaml")
-        return args.checkpoint, config_path
-
-    if not (args.exp_name and args.chk):
-        raise SystemExit("Provide either --checkpoint (+--config) or --exp_name and --chk")
-    log_dir = Path(args.log_base) / args.exp_name
-    chk_dir = Path(args.chk_base) / args.exp_name
-    checkpoint = chk_dir / f"chk_epoch_{args.chk}.pt"
-    config = args.config or str(log_dir / "overall_setting.yaml")
-    if not checkpoint.exists():
-        raise SystemExit(f"Checkpoint not found: {checkpoint}")
-    return str(checkpoint), config
+    try:
+        return _resolve_model_paths(
+            checkpoint=args.checkpoint,
+            config=args.config,
+            exp_name=args.exp_name,
+            chk=args.chk,
+            log_base=args.log_base,
+            chk_base=args.chk_base,
+        )
+    except (ValueError, FileNotFoundError) as exc:
+        raise SystemExit(str(exc)) from exc
 
 
 def shard(intervals: Sequence[Interval], rank: int, world_size: int) -> list[tuple[int, Interval]]:
