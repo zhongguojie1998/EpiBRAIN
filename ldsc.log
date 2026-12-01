@@ -1,0 +1,14 @@
+*********************************************************************
+* LD Score Regression (LDSC)
+* Version 1.0.1
+* (C) 2014-2019 Brendan Bulik-Sullivan and Hilary Finucane
+* Broad Institute of MIT and Harvard / MIT Department of Mathematics
+* GNU General Public License v3
+*********************************************************************
+Call: 
+./ldsc.py \
+--h2 /gpfs/commons/groups/ren_lab/guojiezhong/BICAN/Analysis/12_ldsc/reference/GWAStraits/PGC.Nature.2014.Schizophrenia.sumstats.gz 
+
+Beginning analysis at Sun Aug 30 00:41:25 2026
+Analysis finished at Sun Aug 30 00:41:25 2026
+Total time elapsed: 0.0s

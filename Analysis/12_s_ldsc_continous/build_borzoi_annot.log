@@ -1,0 +1,14 @@
+  20000/1188594  (23s)
+  220000/1188594  (231s)
+  420000/1188594  (440s)
+  620000/1188594  (648s)
+  820000/1188594  (855s)
+  1020000/1188594  (1064s)
+
+L2 computed for 1,188,594 variants in 1241s
+  all    range [0.1321, 233.9575]  mean=5.0983  NaN=0
+  brain  range [0.0180, 49.2514]  mean=0.7957  NaN=0
+all: 22 files, 1,176,285 non-zero SNPs -> /gpfs/commons/groups/ren_lab/guojiezhong/BICAN/Analysis/12_s_ldsc_continous/annotations_by_trait/annotations_borzoi_corrected_PGC_Nature_2014_Schizophrenia_fullinfo.sumstats/all
+brain: 22 files, 1,176,285 non-zero SNPs -> /gpfs/commons/groups/ren_lab/guojiezhong/BICAN/Analysis/12_s_ldsc_continous/annotations_by_trait/annotations_borzoi_corrected_PGC_Nature_2014_Schizophrenia_fullinfo.sumstats/brain
+
+DONE in 1519s

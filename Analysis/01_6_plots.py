@@ -169,18 +169,68 @@ merged_res = res_full_model.merge(res_atac_only, on=['celltype', 'atlas_name'], 
 # ============================================================================
 # Separate scatter plot - saved individually
 # ============================================================================
-fig_scatter, ax_scatter = plt.subplots(figsize=(6, 4))
-sns.scatterplot(data=merged_res, y='pearsonr_log_full', x='pearsonr_log_atac_only',
-                ax=ax_scatter, hue='atlas_name', palette=palette_reversed, s=50, alpha=0.7)
-# add diagonal line
-max_val = max(merged_res['pearsonr_log_full'].max(), merged_res['pearsonr_log_atac_only'].max())
-min_val = min(merged_res['pearsonr_log_full'].min(), merged_res['pearsonr_log_atac_only'].min())
-ax_scatter.plot([min_val, max_val], [min_val, max_val], color='red', linestyle='--')
-ax_scatter.set_ylabel('Gene-level PearsonR (Full Model)')
-ax_scatter.set_xlabel('Gene-level PearsonR (ATAC-only Model)')
-ax_scatter.set_title('ATAC-only vs Full Model')
-fig_scatter.tight_layout()
-fig_scatter.savefig('figures/Gene_level_PearsonR_comparison_ATAC_vs_Full_model.pdf')
+MINIATLAS_EXC = {'L23IT', 'L2IT', 'L34IT', 'L35IT', 'L4IT', 'L45IT', 'L56IT', 'L56NP',
+                 'L5ET', 'L5IT', 'L6B', 'L6CT', 'L6IT-1', 'L6IT-2', 'URL'}
+MINIATLAS_INH = {'ACBGM', 'CBGA', 'LAMP5', 'LAMP5-LHX6', 'MSN', 'PAX6', 'PV-CHC',
+                 'PVALB', 'SNCG', 'SST', 'SST-CHODL', 'VIP'}
+MINIATLAS_NON = {'AST', 'ENDO', 'FBL', 'IMMUNE', 'MGC', 'OGC', 'OPC'}
+BG_NON = {'Astrocyte', 'Microglia', 'Oligodendrocyte', 'OPC'}
+CLASS_PALETTE = {
+    'BG exc Neurons': '#d62728',
+    'BG inh Neurons': '#1f77b4',
+    'Cortex exc Neurons': '#ff9896',
+    'Cortex inh Neurons': '#aec7e8',
+    'Non-neurons': '#7f7f7f',
+}
+
+
+def celltype_class(celltype: str) -> str:
+    """Map '<atlas>-<subclass>' to one of the CLASS_PALETTE keys."""
+    atlas, sub = celltype.split('-', 1)
+    if atlas == 'BasalGanglia':
+        if sub in BG_NON:
+            return 'Non-neurons'
+        if sub.endswith('Glut'):
+            return 'BG exc Neurons'
+        if sub.endswith('GABA') or sub.endswith('MSN'):
+            return 'BG inh Neurons'
+    elif atlas == 'MiniAtlas':
+        if sub in MINIATLAS_NON:
+            return 'Non-neurons'
+        if sub in MINIATLAS_EXC:
+            return 'Cortex exc Neurons'
+        if sub in MINIATLAS_INH:
+            return 'Cortex inh Neurons'
+    raise ValueError(f'No cell class defined for {celltype!r}')
+
+
+merged_res['cell_class'] = merged_res['celltype'].map(celltype_class)
+
+# 300pt x 150pt figure; axes on the left, legend outside to the right
+with mpl.rc_context({'font.size': 6, 'axes.titlesize': 6, 'axes.labelsize': 6,
+                     'xtick.labelsize': 5, 'ytick.labelsize': 5, 'legend.fontsize': 5,
+                     'axes.linewidth': 0.5, 'xtick.major.width': 0.5, 'ytick.major.width': 0.5,
+                     'xtick.major.size': 2, 'ytick.major.size': 2}):
+    fig_scatter = plt.figure(figsize=(300 / 72, 150 / 72))
+    # axes box in figure fractions: [left, bottom, width, height]; square in absolute size (~105pt)
+    ax_scatter = fig_scatter.add_axes([0.16, 0.2, 0.35, 0.7])
+    sns.scatterplot(data=merged_res, y='pearsonr_log_full', x='pearsonr_log_atac_only',
+                    ax=ax_scatter, hue='cell_class', hue_order=list(CLASS_PALETTE),
+                    palette=CLASS_PALETTE, s=8, alpha=0.8, linewidth=0.2, edgecolor='white')
+    lo = min(merged_res['pearsonr_log_full'].min(), merged_res['pearsonr_log_atac_only'].min())
+    hi = max(merged_res['pearsonr_log_full'].max(), merged_res['pearsonr_log_atac_only'].max())
+    pad = 0.03 * (hi - lo)
+    lo, hi = lo - pad, hi + pad
+    ax_scatter.plot([lo, hi], [lo, hi], color='black', linestyle='--', lw=0.5, zorder=0)
+    ax_scatter.set_xlim(lo, hi)
+    ax_scatter.set_ylim(lo, hi)
+    ax_scatter.set_aspect('equal')
+    ax_scatter.set_ylabel('Gene-level PearsonR\n(Full model)')
+    ax_scatter.set_xlabel('Gene-level PearsonR (ATAC-only model)')
+    sns.despine(ax=ax_scatter)
+    ax_scatter.legend(loc='center left', bbox_to_anchor=(1.05, 0.5), frameon=False,
+                      handletextpad=0.2, borderaxespad=0, markerscale=0.8)
+    fig_scatter.savefig('figures/Gene_level_PearsonR_comparison_ATAC_vs_Full_model_by_cell_class.pdf')
 
 # %%
 # bar plot of relative change per cell type (Full vs ATAC-only)
