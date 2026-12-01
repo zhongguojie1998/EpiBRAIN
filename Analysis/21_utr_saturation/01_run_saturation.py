@@ -41,6 +41,17 @@ Output <run_dir>/shards/shard_XXXXX.h5 (all row indices are local to the shard)
         gene j                         genes[windows/gene_start[w] + j], ref rna/ref[same]
     Variants whose reference base is not ACGT have valid=False and NaN values.
 
+Modes:
+    --run_dir DIR       shared filesystem (run_lab.sh): workers claim shards of
+                        DIR/plan.h5 and write DIR/shards/shard_XXXXX.h5
+    --shard N           one shard of --plan into --output; for cross-platform jobs
+                        (EpiBRAINx scripts/cross_platform_slurm), one array element each.
+                        Rerunning with an existing --output resumes it.
+
+Paths on the command line are relative to the working directory. Configs come from
+this checkout (logs/, tracked in git); the checkpoint and FASTA come from --bican_root
+(default: this checkout), so the code can run from a git worktree without data.
+
 Usage:
     python Analysis/21_utr_saturation/01_run_saturation.py \
         --run_dir Res/utr_saturation --device cuda:0 --worker_id euler-gpu0
@@ -48,6 +59,11 @@ Usage:
     # pilot: one shard, then stop
     python Analysis/21_utr_saturation/01_run_saturation.py \
         --run_dir Res/utr_saturation_pilot --device cuda:0 --max_shards 1
+
+    # one shard, code from a worktree, data from the platform's BICAN checkout
+    python ../EpiBRAINx-xp-utr-saturation.deps/BICAN/Analysis/21_utr_saturation/01_run_saturation.py \
+        --plan Data/intermediate/utr_saturation/plan.h5 --shard 7 \
+        --output Data/intermediate/utr_saturation/shards/shard_7.h5 --bican_root ../BICAN
 """
 
 from __future__ import annotations
@@ -63,6 +79,7 @@ import time
 import warnings
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Callable
 
 import h5py
 import numpy as np
@@ -73,7 +90,6 @@ from tqdm import tqdm
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.append(str(ROOT / "Model"))
 sys.path.append(str(ROOT / "Analysis"))
-os.chdir(ROOT)
 warnings.filterwarnings("ignore")
 
 from epibrain_engine import (  # noqa: E402
@@ -575,7 +591,7 @@ class SaturationRunner:
         return OutputShape(len(self.chromatin_tracks), len(self.celltypes), self.engine.celltype_hidden_dim)
 
     # -- per-shard ----------------------------------------------------------
-    def run_shard(self, store: ShardStore, progress: ProgressFile, desc: str) -> None:
+    def run_shard(self, store: ShardStore, progress: ProgressFile | None, desc: str) -> None:
         lay = store.layout
         todo_total = int((store.valid & ~store.done).sum())
         with tqdm(total=todo_total, desc=desc, mininterval=60, unit="var") as pbar:
@@ -589,7 +605,7 @@ class SaturationRunner:
     # -- per-window ---------------------------------------------------------
     @torch.inference_mode()
     def _run_window(
-        self, store: ShardStore, wr: int, rows: np.ndarray, progress: ProgressFile, pbar: tqdm
+        self, store: ShardStore, wr: int, rows: np.ndarray, progress: ProgressFile | None, pbar: tqdm
     ) -> None:
         eng, lay, plan = self.engine, store.layout, self.plan
         w = int(lay.windows[wr])
@@ -650,10 +666,11 @@ class SaturationRunner:
         if len(buf):
             self._flush(store, wr, buf, progress)
 
-    def _flush(self, store: ShardStore, wr: int, buf: VariantBuffer, progress: ProgressFile) -> None:
+    def _flush(self, store: ShardStore, wr: int, buf: VariantBuffer, progress: ProgressFile | None) -> None:
         rows, merged = buf.take()
         store.write_variants(wr, rows, merged)
-        progress.update(store.n_valid_done)
+        if progress is not None:
+            progress.update(store.n_valid_done)
 
     # -- summaries ----------------------------------------------------------
     def _exon_matrix(self, w: int, out_start: int) -> tuple[torch.Tensor, torch.Tensor, np.ndarray]:
@@ -803,12 +820,17 @@ def check_run_config(run_dir: Path, settings: dict[str, object]) -> None:
 # ---------------------------------------------------------------------------
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("--run_dir", required=True, help="Directory holding plan.h5; outputs go here")
-    p.add_argument("--plan", default=None, help="Plan file (default: <run_dir>/plan.h5)")
+    mode = p.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--run_dir",
+                      help="Shared-filesystem mode: claim shards of <run_dir>/plan.h5, write <run_dir>/shards/")
+    mode.add_argument("--shard", type=int,
+                      help="Single-shard mode: run this shard of --plan into --output (cross-platform jobs)")
+    p.add_argument("--plan", default=None, help="Plan file (run_dir mode default: <run_dir>/plan.h5)")
+    p.add_argument("--output", default=None, help="Single-shard mode: output HDF5 file")
     p.add_argument("--device", default="cuda:0")
-    p.add_argument("--worker_id", default=None, help="Stable id for resuming (default: <host>-<device>)")
-    p.add_argument("--shards", type=int, nargs="*", default=None, help="Restrict to these shard ids")
-    p.add_argument("--max_shards", type=int, default=None, help="Stop after this many shards")
+    p.add_argument("--worker_id", default=None, help="run_dir mode: stable id for resuming (default: <host>-<device>)")
+    p.add_argument("--shards", type=int, nargs="*", default=None, help="run_dir mode: restrict to these shard ids")
+    p.add_argument("--max_shards", type=int, default=None, help="run_dir mode: stop after this many shards")
     p.add_argument("--batch_size", type=int, default=2,
                    help="Sequences per forward pass per strand (both strands: 2x this)")
     p.add_argument("--strand", choices=STRAND_CHOICES, default=STRAND_BOTH)
@@ -816,20 +838,63 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--flush_every", type=int, default=512, help="Variants between saves")
     p.add_argument("--allow_tf32", action="store_true",
                    help="Allow TF32 convolutions/matmuls (faster on Ampere+, ~1e-3 relative error)")
+    p.add_argument("--bican_root", default=str(ROOT),
+                   help="BICAN checkout holding the untracked Chk/ and Data/source/ "
+                        "(default: the checkout this script is in)")
     p.add_argument("--exp_name", "-e", default=DEFAULT_EXP_NAME)
     p.add_argument("--chk", default=DEFAULT_CHK)
     p.add_argument("--checkpoint", default=None)
     p.add_argument("--config", default=None)
-    p.add_argument("--log_base", default="./logs")
-    p.add_argument("--chk_base", default="./Chk")
+    p.add_argument("--log_base", default=str(ROOT / "logs"),
+                   help="Model configs, tracked in git (default: <this checkout>/logs)")
+    p.add_argument("--chk_base", default=None, help="Default: <bican_root>/Chk")
     return p
 
 
+def _check_args(p: argparse.ArgumentParser, args: argparse.Namespace) -> None:
+    if args.shard is not None:
+        if args.plan is None or args.output is None:
+            p.error("--shard needs --plan and --output")
+        claim_only = [f for f in ("worker_id", "shards", "max_shards") if getattr(args, f) is not None]
+        if claim_only:
+            p.error(f"--shard mode does not take {', '.join('--' + f for f in claim_only)}")
+    elif args.output is not None:
+        p.error("--output is for --shard mode")
+
+
+def process_shard(
+    runner: SaturationRunner,
+    plan: Plan,
+    sid: int,
+    path: Path,
+    fasta: Fasta,
+    attrs: dict[str, object],
+    progress_for: Callable[[ShardStore], ProgressFile] | None = None,
+) -> None:
+    """Create or resume one shard file and run every variant it still lacks."""
+    layout = ShardLayout.build(plan, sid, runner.window_size)
+    store = ShardStore.open_or_create(path, plan, sid, layout, fasta, runner.output_shape, attrs)
+    t0 = time.time()
+    try:
+        progress = progress_for(store) if progress_for is not None else None
+        runner.run_shard(store, progress, desc=f"shard {sid}")
+        complete = store.complete
+    finally:
+        store.close()
+    if not complete:
+        raise RuntimeError(f"Shard {sid} finished its loop but has unfinished variants")
+    logger.info(f"Shard {sid} done in {(time.time() - t0) / 3600:.2f} h -> {path}")
+
+
 def main() -> None:
-    args = build_parser().parse_args()
-    run_dir = Path(args.run_dir).resolve()
-    plan = Plan.load(Path(args.plan).resolve() if args.plan else run_dir / "plan.h5")
-    worker_id = args.worker_id or f"{socket.gethostname().split('.')[0]}-{args.device.replace(':', '')}"
+    parser = build_parser()
+    args = parser.parse_args()
+    _check_args(parser, args)
+
+    run_dir = Path(args.run_dir).resolve() if args.run_dir else None
+    plan_path = Path(args.plan).resolve() if args.plan else run_dir / "plan.h5"
+    plan = Plan.load(plan_path)
+    bican_root = Path(args.bican_root).resolve()
 
     torch.backends.cudnn.benchmark = False
     torch.backends.cudnn.deterministic = True
@@ -838,21 +903,25 @@ def main() -> None:
 
     try:
         checkpoint, config = resolve_model_paths(
-            args.checkpoint, args.config, args.exp_name, args.chk, args.log_base, args.chk_base
+            args.checkpoint, args.config, args.exp_name, args.chk,
+            args.log_base, args.chk_base or str(bican_root / "Chk"),
         )
     except (ValueError, FileNotFoundError) as exc:
         raise SystemExit(str(exc)) from exc
 
-    check_run_config(run_dir, {
-        "plan": str(plan.path),
-        "checkpoint": str(Path(checkpoint).resolve()),
-        "config": str(Path(config).resolve()),
-        "strand": args.strand,
-        "pseudocount": args.pseudocount,
-        "allow_tf32": args.allow_tf32,
-    })
+    if run_dir is not None:
+        check_run_config(run_dir, {
+            "plan": str(plan.path),
+            "checkpoint": str(Path(checkpoint).resolve()),
+            "config": str(Path(config).resolve()),
+            "strand": args.strand,
+            "pseudocount": args.pseudocount,
+            "allow_tf32": args.allow_tf32,
+        })
 
-    engine = EpiBrainEngine(checkpoint, config, device=args.device, want_embedding=True, untransform=True)
+    engine = EpiBrainEngine(
+        checkpoint, config, device=args.device, want_embedding=True, untransform=True, data_root=bican_root
+    )
     geom = engine.geometry
     for key, value in (("seq_len", geom.seq_len), ("window_size", geom.window_size),
                        ("n_window", geom.n_window), ("crop_bp", geom.crop_bp)):
@@ -860,7 +929,6 @@ def main() -> None:
             raise SystemExit(f"Plan {key}={plan.attrs[key]} but model has {value}")
 
     runner = SaturationRunner(engine, plan, args.strand, args.batch_size, args.pseudocount, args.flush_every)
-    shape = runner.output_shape
     attrs: dict[str, object] = {
         "plan": str(plan.path),
         "checkpoint": str(Path(checkpoint).resolve()),
@@ -872,15 +940,25 @@ def main() -> None:
         "celltypes": json.dumps(runner.celltypes),
         "rna_strand_rule": json.dumps(RNA_MODALITY_FOR_GENE_STRAND),
         "allow_tf32": args.allow_tf32,
+        "batch_size": args.batch_size,
         "lfc": "log2((alt + pseudocount) / (ref + pseudocount)), untransformed scale",
     }
+    fasta = Fasta(engine.fasta_path)
 
+    if args.shard is not None:
+        if not 0 <= args.shard < plan.n_shards:
+            raise SystemExit(f"--shard {args.shard} out of range [0, {plan.n_shards})")
+        logger.info(f"Shard {args.shard} on {args.device}, batch {args.batch_size} -> {args.output}")
+        process_shard(runner, plan, args.shard, Path(args.output).resolve(), fasta, attrs)
+        return
+
+    assert run_dir is not None
+    worker_id = args.worker_id or f"{socket.gethostname().split('.')[0]}-{args.device.replace(':', '')}"
     candidates = list(range(plan.n_shards)) if args.shards is None else sorted(set(args.shards))
     bad = [s for s in candidates if not 0 <= s < plan.n_shards]
     if bad:
         raise SystemExit(f"Shard ids out of range [0, {plan.n_shards}): {bad}")
     claimer = ShardClaimer(run_dir, worker_id, candidates)
-    fasta = Fasta(engine.fasta_path)
     logger.info(f"Worker {worker_id} on {args.device}: {len(candidates)} candidate shards, batch {args.batch_size}")
 
     n_processed = 0
@@ -889,22 +967,12 @@ def main() -> None:
         if sid is None:
             logger.info("No shards left to claim")
             break
-        layout = ShardLayout.build(plan, sid, geom.window_size)
-        store = ShardStore.open_or_create(
-            run_dir / "shards" / f"shard_{sid:05d}.h5", plan, sid, layout, fasta, shape, attrs
+        process_shard(
+            runner, plan, sid, run_dir / "shards" / f"shard_{sid:05d}.h5", fasta, attrs,
+            progress_for=lambda st, sid=sid: ProgressFile(run_dir, sid, worker_id, st.n_valid, st.n_valid_done),
         )
-        try:
-            progress = ProgressFile(run_dir, sid, worker_id, store.n_valid, store.n_valid_done)
-            t0 = time.time()
-            runner.run_shard(store, progress, desc=f"shard {sid}")
-            complete = store.complete
-        finally:
-            store.close()
-        if not complete:
-            raise RuntimeError(f"Shard {sid} finished its loop but has unfinished variants")
         claimer.mark_done(sid)
         n_processed += 1
-        logger.info(f"Shard {sid} done in {(time.time() - t0) / 3600:.2f} h")
 
 
 if __name__ == "__main__":

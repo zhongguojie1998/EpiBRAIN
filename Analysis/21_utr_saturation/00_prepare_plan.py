@@ -51,7 +51,6 @@ import pandas as pd
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.append(str(ROOT / "Model"))
 sys.path.append(str(ROOT / "Analysis"))
-os.chdir(ROOT)
 
 from epibrain_engine import (  # noqa: E402
     DEFAULT_EXP_NAME,
@@ -63,8 +62,8 @@ from epibrain_engine import (  # noqa: E402
 logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(levelname)s - %(message)s")
 logger = logging.getLogger(__name__)
 
-DEFAULT_GTF = "Data/source/gencode.v48.annotation.gtf.gz"
-DEFAULT_CONFIG = f"logs/{DEFAULT_EXP_NAME}/overall_setting.yaml"
+DEFAULT_CONFIG = ROOT / "logs" / DEFAULT_EXP_NAME / "overall_setting.yaml"  # tracked in git
+GTF_REL = "Data/source/gencode.v48.annotation.gtf.gz"  # under --bican_root
 DEFAULT_BIOTYPES = ("protein_coding", "lncRNA")
 
 _ATTR_RE = {
@@ -291,8 +290,10 @@ def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--bed", required=True, help="UTR BED: chrom, start, end [, name, id]")
     p.add_argument("--output_dir", "-o", required=True)
-    p.add_argument("--gtf", default=DEFAULT_GTF)
-    p.add_argument("--config", default=DEFAULT_CONFIG, help="Model overall_setting.yaml (geometry + FASTA)")
+    p.add_argument("--bican_root", default=str(ROOT),
+                   help="BICAN checkout holding Data/source/ (FASTA, GTF); default: this checkout")
+    p.add_argument("--gtf", default=None, help=f"Default: <bican_root>/{GTF_REL}")
+    p.add_argument("--config", default=str(DEFAULT_CONFIG), help="Model overall_setting.yaml (geometry + FASTA)")
     p.add_argument("--biotypes", nargs="+", default=list(DEFAULT_BIOTYPES), help="GENCODE gene_type values for RNA genes")
     p.add_argument("--exclude_chroms", nargs="*", default=["chrM"])
     p.add_argument("--flank_bins", type=int, default=31,
@@ -313,7 +314,9 @@ def main() -> None:
 
     cfg = load_model_config(args.config)
     geom = OutputGeometry.from_config(cfg)
-    fasta_path = str((ROOT / cfg.data.refer_genom).resolve())
+    bican_root = Path(args.bican_root).resolve()
+    gtf_path = Path(args.gtf) if args.gtf else bican_root / GTF_REL
+    fasta_path = str((bican_root / cfg.data.refer_genom).resolve())
     chrom_sizes = read_chrom_sizes(fasta_path)
     if not chrom_sizes:
         raise SystemExit(f"FASTA index {fasta_path}.fai is required")
@@ -343,7 +346,7 @@ def main() -> None:
     elif (utr_window < 0).any():
         raise RuntimeError(f"{int((utr_window < 0).sum())} BED rows fall outside the merged windows")
 
-    genes = load_genes(Path(args.gtf), set(args.biotypes), set(windows["chrom"].unique()))
+    genes = load_genes(gtf_path, set(args.biotypes), set(windows["chrom"].unique()))
     gene_ptr, gene_idx, covered_bp = genes_per_window(windows, genes, geom.output_span)
 
     n_var = windows["n_var"].to_numpy()
@@ -362,7 +365,7 @@ def main() -> None:
             "seq_len": geom.seq_len, "window_size": geom.window_size, "n_window": geom.n_window,
             "crop_bp": geom.crop_bp, "flank_bins": args.flank_bins,
             "biotypes": ",".join(args.biotypes), "bed": str(Path(args.bed).resolve()),
-            "gtf": str(Path(args.gtf).resolve()), "fasta": fasta_path,
+            "gtf": str(gtf_path.resolve()), "fasta": fasta_path,
             "config": str(Path(args.config).resolve()),
             "n_windows": len(windows), "n_variants": int(n_var.sum()), "n_shards": len(shard_df),
         })

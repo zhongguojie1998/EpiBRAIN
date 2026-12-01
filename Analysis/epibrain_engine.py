@@ -172,8 +172,16 @@ class EpiBrainEngine:
         want_embedding: bool = False,
         untransform: bool = True,
         require_label_meta: bool = True,
+        data_root: str | Path | None = None,
     ) -> None:
+        """
+        data_root: BICAN checkout holding the untracked data the config names by
+        relative path (Data/source/hg38/hg38.fa). Defaults to this checkout; set it when
+        the code runs from a git worktree without data (cross-platform jobs). Label
+        metadata is tracked in git and always comes from this checkout.
+        """
         self.device = torch.device(device)
+        self.data_root = Path(data_root).resolve() if data_root is not None else ROOT
         self.want_embedding = want_embedding
         self.untransform = untransform
 
@@ -195,7 +203,7 @@ class EpiBrainEngine:
         self.celltype_num = int(self.cfg.model.output_heads.regression.celltype_num)
         self.celltype_hidden_dim = int(self.cfg.model.output_heads.celltype_hidden_dim)
 
-        self.fasta_path = str((ROOT / self.cfg.data.refer_genom).resolve())
+        self.fasta_path = str((self.data_root / self.cfg.data.refer_genom).resolve())
         logger.info(f"Loading FASTA from {self.fasta_path}")
         self.fasta = FastaInterval(fasta_file=self.fasta_path, context_length=self.seq_len)
         self.chrom_sizes = read_chrom_sizes(self.fasta_path)
