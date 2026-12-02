@@ -2,9 +2,15 @@
 """
 Plan a UTR saturation-mutagenesis run with EpiBRAIN.
 
-Merges overlapping UTRs, centres one model window on each merged UTR, lists the
-genes whose exons fall inside each window's output, and groups windows into
-shards for 01_run_saturation.py. CPU only.
+Merges overlapping UTRs, splits merged runs into pieces of at most --max_window_bp
+(100 bp by default), centres one model window on each piece, lists the genes whose
+exons fall inside each window's output, and packs consecutive windows into shards
+of about --variants_per_shard variants for 01_run_saturation.py. CPU only.
+
+Shard size sets the run time of one job element: at 1,600 variants a shard takes
+~10 min on an RTX PRO 6000 Blackwell (2.4 variants/s) and ~20 min on an A40
+(1.3 variants/s), strict fp32, batch 2 (pilot, 2026-12-01). Each window adds one
+reference pass, under 1% of a 300-variant window.
 
 Variants are implicit: every SNV (3 per bp) inside each merged UTR. Window w owns
 global variant rows [var_offset[w], var_offset[w] + n_var[w]); 0-based position p
@@ -28,9 +34,9 @@ Usage:
         --bed /home/az2798/Hi-Res/generated_data/processed_utr_metadata.bed \
         --output_dir Res/utr_saturation
 
-    # pilot: first 20 windows only
+    # pilot: first 40 shards only
     python Analysis/21_utr_saturation/00_prepare_plan.py \
-        --bed processed_utr_metadata.bed --output_dir Res/utr_saturation_pilot --max_windows 20
+        --bed processed_utr_metadata.bed --output_dir Res/utr_saturation_pilot --max_shards 40
 """
 
 from __future__ import annotations
@@ -262,11 +268,15 @@ def genes_per_window(
 # Shards
 # ---------------------------------------------------------------------------
 def assign_shards(n_var: np.ndarray, variants_per_shard: int) -> np.ndarray:
-    """Consecutive windows per shard; a shard closes once it holds >= variants_per_shard."""
+    """
+    Consecutive windows per shard. A window joins the open shard when that brings the
+    shard's variant count closer to variants_per_shard (acc + n/2 <= target), so every
+    shard holds the target +/- half of its largest window.
+    """
     shard = np.empty(len(n_var), dtype=np.int32)
     sid, acc = 0, 0
     for i, n in enumerate(n_var):
-        if acc >= variants_per_shard:
+        if acc > 0 and 2 * acc + int(n) > 2 * variants_per_shard:
             sid, acc = sid + 1, 0
         shard[i] = sid
         acc += int(n)
@@ -298,10 +308,12 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--exclude_chroms", nargs="*", default=["chrM"])
     p.add_argument("--flank_bins", type=int, default=31,
                    help="Chromatin signal = variant bin +/- flank_bins (31 -> 63 bins, 2,016 bp)")
-    p.add_argument("--max_window_bp", type=int, default=100_000,
-                   help="Split merged UTR runs longer than this into several windows")
-    p.add_argument("--variants_per_shard", type=int, default=50_000)
-    p.add_argument("--max_windows", type=int, default=None, help="Keep only the first N windows (pilot runs)")
+    p.add_argument("--max_window_bp", type=int, default=100,
+                   help="Split merged UTR runs into windows of at most this many bp (3 variants per bp); "
+                        "smaller windows pack shards closer to --variants_per_shard")
+    p.add_argument("--variants_per_shard", type=int, default=1_600,
+                   help="Target variants per shard (one job element); sets its run time")
+    p.add_argument("--max_shards", type=int, default=None, help="Keep only the first N shards (pilot runs)")
     p.add_argument("--force", action="store_true", help="Overwrite an existing plan.h5")
     return p
 
@@ -327,8 +339,10 @@ def main() -> None:
 
     bed = load_utr_bed(Path(args.bed), chrom_sizes, set(args.exclude_chroms))
     windows = merge_and_split(bed, list(chrom_sizes), args.max_window_bp)
-    if args.max_windows is not None:
-        windows = windows.iloc[: args.max_windows].copy()
+    windows["n_var"] = 3 * (windows["end"] - windows["start"])
+    windows["shard"] = assign_shards(windows["n_var"].to_numpy(), args.variants_per_shard)
+    if args.max_shards is not None:
+        windows = windows[windows["shard"] < args.max_shards].copy()
 
     windows["center"] = (windows["start"] + windows["end"]) // 2
     windows["out_start"] = windows["center"].map(geom.output_start).astype(np.int64)
@@ -336,13 +350,11 @@ def main() -> None:
     last_bin = (windows["end"] - 1 - windows["out_start"]) // geom.window_size
     if (first_bin < args.flank_bins).any() or (last_bin >= geom.n_window - args.flank_bins).any():
         raise RuntimeError("Some UTR positions have flank bins outside the model output")
-    windows["n_var"] = 3 * (windows["end"] - windows["start"])
     windows["var_offset"] = np.concatenate([[0], np.cumsum(windows["n_var"].to_numpy())[:-1]])
-    windows["shard"] = assign_shards(windows["n_var"].to_numpy(), args.variants_per_shard)
     utr_window = assign_utr_rows(bed, windows)
-    if args.max_windows is not None:
+    if args.max_shards is not None:
         bed, utr_window = bed[utr_window >= 0].reset_index(drop=True), utr_window[utr_window >= 0]
-        logger.info(f"Pilot: kept {len(windows)} windows, {len(bed)} BED rows")
+        logger.info(f"Pilot: kept {args.max_shards} shards, {len(windows)} windows, {len(bed)} BED rows")
     elif (utr_window < 0).any():
         raise RuntimeError(f"{int((utr_window < 0).sum())} BED rows fall outside the merged windows")
 
@@ -395,13 +407,14 @@ def main() -> None:
     )
     n_chromatin, n_ct = count_label_tracks(cfg.logging.log_dir)
     hidden = int(cfg.model.output_heads.celltype_hidden_dim)
+    emb_strands = 2  # 01_run_saturation.py --strand both (default) keeps one embedding per strand
     est_bytes = 4 * (
-        int(n_var.sum()) * (2 * n_chromatin + n_ct * hidden)  # chromatin alt+lfc, alt embedding
-        + int((n_genes * n_var).sum()) * 2 * n_ct  # RNA alt+lfc
+        int(n_var.sum()) * (n_chromatin + emb_strands * n_ct * hidden)  # chromatin alt, alt embeddings
+        + int((n_genes * n_var).sum()) * n_ct  # RNA alt
     )
     logger.info(
         f"Expected variant-level output ~{est_bytes / 1e12:.2f} TB "
-        f"(fp32, {n_chromatin} chromatin tracks, {n_ct} cell types)"
+        f"(fp32, {n_chromatin} chromatin tracks, {n_ct} cell types, {emb_strands} embedding strands)"
     )
 
 
