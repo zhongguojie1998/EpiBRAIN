@@ -45,6 +45,9 @@ STRAND_BOTH = "both"
 STRAND_FORWARD = "forward"
 STRAND_REVERSE = "reverse"
 STRAND_CHOICES = (STRAND_BOTH, STRAND_FORWARD, STRAND_REVERSE)
+# Labels of the strand axis of forward(..., emb_per_strand=True)
+EMB_STRAND_FORWARD = "forward"
+EMB_STRAND_RC = "reverse_complement"
 
 # Default model: full atlas fine-tune. Alternative (basal ganglia only):
 #   --exp_name full_finetune_original_loss_celltype_head_dim8_linear --chk 20
@@ -335,7 +338,7 @@ class EpiBrainEngine:
     # -- inference --------------------------------------------------------
     @torch.inference_mode()
     def forward(
-        self, seqs: torch.Tensor, strand: str = STRAND_BOTH
+        self, seqs: torch.Tensor, strand: str = STRAND_BOTH, emb_per_strand: bool = False
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
         """
         Run the model on a batch of one-hot sequences.
@@ -347,7 +350,15 @@ class EpiBrainEngine:
         Returns, on self.device and in forward-strand bin order:
             pred [B, n_window, n_dims]   raw output-dim order; untransformed when
                                          self.untransform (use to_label_order())
-            emb  [B, n_window, C, H]     or None when embeddings were not requested
+            emb  [B, n_window, C, H]     strand mean, or None when embeddings were not requested
+                 [B, S, n_window, C, H]  with emb_per_strand: one per strand, ordered as
+                                         embedding_strands(strand)
+
+        Every strand's prediction and embedding is returned in forward-strand bin order.
+        The reverse-complement prediction also swaps RNAplus/RNAminus; its embedding
+        cannot be swapped (the 8-dim cell embedding has no plus/minus pairing), so the
+        head decodes it to the RC pass's own RNA strands. The strand-mean embedding
+        therefore mixes RNA strands; use emb_per_strand when the RNA strand matters.
         """
         if strand not in STRAND_CHOICES:
             raise ValueError(f"Unknown strand '{strand}'. Expected one of {STRAND_CHOICES}")
@@ -386,7 +397,9 @@ class EpiBrainEngine:
 
         pred = preds[0] if len(preds) == 1 else (preds[0] + preds[1]) / 2.0
         emb = None
-        if embs:
+        if embs and emb_per_strand:
+            emb = torch.stack(embs, dim=1)
+        elif embs:
             emb = embs[0] if len(embs) == 1 else (embs[0] + embs[1]) / 2.0
         if self.untransform:
             pred = untransform(pred, self._untransform_params(pred.shape[-1]))
@@ -395,6 +408,18 @@ class EpiBrainEngine:
     def to_label_order(self, pred: torch.Tensor) -> torch.Tensor:
         """Reorder the last axis from output-dim order to label_names order."""
         return pred[..., torch.as_tensor(self.dim_index, device=pred.device)]
+
+
+def embedding_strands(strand: str) -> tuple[str, ...]:
+    """Strand-axis labels of EpiBrainEngine.forward(..., emb_per_strand=True), in order."""
+    if strand not in STRAND_CHOICES:
+        raise ValueError(f"Unknown strand '{strand}'. Expected one of {STRAND_CHOICES}")
+    out: list[str] = []
+    if strand in (STRAND_BOTH, STRAND_FORWARD):
+        out.append(EMB_STRAND_FORWARD)
+    if strand in (STRAND_BOTH, STRAND_REVERSE):
+        out.append(EMB_STRAND_RC)
+    return tuple(out)
 
 
 def read_chrom_sizes(fasta_path: str) -> dict[str, int]:

@@ -3,19 +3,23 @@
 UTR saturation mutagenesis with EpiBRAIN: one GPU worker.
 
 For every SNV in a plan from 00_prepare_plan.py, stores, for all cell types:
-  chromatin  ATAC / K27Ac / K27Me3 / K9Me3: ref, alt and LFC of the signal summed
-             over the variant bin +/- flank_bins (63 bins, 2,016 bp by default)
-  rna        ref, alt and LFC of the strand-matched RNA signal summed over the exon
-             bins of every gene in the window's output (RNAminus for + strand genes,
-             RNAplus for - strand genes)
-  embedding  shared_cell_encoder output [C, H] at the variant bin, ref and alt
+  chromatin  ATAC / K27Ac / K27Me3 / K9Me3: ref and alt signal summed over the
+             variant bin +/- flank_bins (63 bins, 2,016 bp by default)
+  rna        ref and alt strand-matched RNA signal summed over the exon bins of every
+             gene in the window's output (RNAminus for + strand genes, RNAplus for
+             - strand genes)
+  embedding  shared_cell_encoder output [S, C, H] at the variant bin, ref and alt,
+             one per strand (forward, reverse complement), both in genomic bin order
 
-One 524 kb window is centred on each merged UTR; the reference runs once per window
+One 524 kb window is centred on each UTR piece of the plan; the reference runs once per window
 and each SNV is one alt sequence. --strand both (default) stacks forward and
-reverse-complement into one batch and averages them. Every forward pass uses the
-same batch shape (the reference shares the first batch; the last batch is padded
-with reference copies), so ref and alt go through identical GPU kernels.
-LFC = log2((alt + pc) / (ref + pc)) on the untransformed scale, pc = --pseudocount.
+reverse-complement into one batch. Predictions are averaged over the two strands
+(RC output flipped and RNAplus/RNAminus swapped). Embeddings are kept per strand:
+the RC embedding cannot be strand-swapped, so its mean with the forward one would
+mix RNA strands (EpiBrainEngine.forward). Every forward pass uses the same batch
+shape (the reference shares the first batch; the last batch is padded with
+reference copies), so ref and alt go through identical GPU kernels. Values are on
+the untransformed scale; LFC = log2((alt + 1) / (ref + 1)) is left to the reader.
 
 Work is split into shards (plan.h5:/shards). Workers claim shards through lock
 directories in <run_dir>/locks, so workers on any machines that share <run_dir>
@@ -30,14 +34,15 @@ Output <run_dir>/shards/shard_XXXXX.h5 (all row indices are local to the shard)
     refbins/   window_row, bin (output bin in the window), start (0-based genomic)
     genes/     window_row, gene_id, gene_name, gene_type, strand, exon_bp,
                covered_exon_bp, n_exon_bins
-    chromatin/ ref [n_refbins, T]   alt [n_var, T]   lfc [n_var, T]
-    rna/       ref [n_genes, C]     alt [n_rna, C]   lfc [n_rna, C]
-    embedding/ ref [n_refbins, C, H]                 alt [n_var, C, H]
-    attrs      chromatin_tracks, celltypes (JSON), flank_bins, pseudocount, strand, ...
+    chromatin/ ref [n_refbins, T]        alt [n_var, T]
+    rna/       ref [n_genes, C]          alt [n_rna, C]
+    embedding/ ref [n_refbins, S, C, H]  alt [n_var, S, C, H]
+    attrs      format_version, chromatin_tracks, celltypes, embedding_strands (JSON),
+               flank_bins, strand, ...
 
     Variant row v, window row w = variants/window_row[v]:
         chromatin ref, embedding ref   row variants/refbin_row[v]
-        rna alt / lfc                  rows rna_row[v] + j, j < windows/n_genes[w]
+        rna alt                        rows rna_row[v] + j, j < windows/n_genes[w]
         gene j                         genes[windows/gene_start[w] + j], ref rna/ref[same]
     Variants whose reference base is not ACGT have valid=False and NaN values.
 
@@ -71,7 +76,6 @@ from __future__ import annotations
 import argparse
 import json
 import logging
-import math
 import os
 import socket
 import sys
@@ -99,13 +103,15 @@ from epibrain_engine import (  # noqa: E402
     STRAND_BOTH,
     STRAND_CHOICES,
     EpiBrainEngine,
+    embedding_strands,
     resolve_model_paths,
 )
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(levelname)s - %(message)s")
 logger = logging.getLogger(__name__)
 
-LN2 = math.log(2.0)
+# 2: no LFC datasets; embeddings per strand [.., S, C, H]. Bump on any layout change.
+FORMAT_VERSION = 2
 BASES = "ACGT"
 # base code (A=0 .. T=3, other=4) -> the three alt codes in ACGT order
 ALT_CODES = np.array([[1, 2, 3], [0, 2, 3], [0, 1, 3], [0, 1, 2]], dtype=np.int8)
@@ -271,6 +277,7 @@ class OutputShape:
     n_chromatin: int
     n_celltypes: int
     hidden: int
+    n_emb_strands: int
 
 
 class ShardStore:
@@ -280,6 +287,12 @@ class ShardStore:
         self.path = path
         self.layout = layout
         self.hf = h5py.File(path, "r+", libver="latest", locking=False, rdcc_nbytes=H5_CACHE_BYTES)
+        version = int(self.hf.attrs.get("format_version", 1))
+        if version != FORMAT_VERSION:
+            self.hf.close()
+            raise RuntimeError(
+                f"{path} has format {version}, this worker writes {FORMAT_VERSION}; move it away to rerun the shard"
+            )
         self.hf.swmr_mode = True
         v = self.hf["variants"]
         self.pos = v["pos"][:].astype(np.int64)
@@ -367,6 +380,7 @@ class ShardStore:
         with h5py.File(tmp, "w", libver="latest", locking=False) as hf:
             hf.attrs.update(attrs)
             hf.attrs["shard"] = sid
+            hf.attrs["format_version"] = FORMAT_VERSION
 
             wg = hf.create_group("windows")
             wg.create_dataset("index", data=win.astype(np.int32))
@@ -404,19 +418,17 @@ class ShardStore:
             gg.create_dataset("covered_exon_bp", data=g_cov.astype(np.int64))
             _dataset(gg, "n_exon_bins", (lay.n_gene_total,), np.int32, 65536, data=np.full(lay.n_gene_total, -1, np.int32))
 
-            n_t, n_c, n_h = shape.n_chromatin, shape.n_celltypes, shape.hidden
+            n_t, n_c, n_h, n_s = shape.n_chromatin, shape.n_celltypes, shape.hidden, shape.n_emb_strands
             nan = np.float32("nan")
             cg = hf.create_group("chromatin")
             _dataset(cg, "ref", (lay.n_refbin_total, n_t), np.float32, 1024, nan)
             _dataset(cg, "alt", (lay.n_var_total, n_t), np.float32, 1024, nan)
-            _dataset(cg, "lfc", (lay.n_var_total, n_t), np.float32, 1024, nan)
             ng = hf.create_group("rna")
             _dataset(ng, "ref", (lay.n_gene_total, n_c), np.float32, 4096, nan)
             _dataset(ng, "alt", (lay.n_rna_total, n_c), np.float32, 4096, nan)
-            _dataset(ng, "lfc", (lay.n_rna_total, n_c), np.float32, 4096, nan)
             eg = hf.create_group("embedding")
-            _dataset(eg, "ref", (lay.n_refbin_total, n_c, n_h), np.float32, 512, nan)
-            _dataset(eg, "alt", (lay.n_var_total, n_c, n_h), np.float32, 512, nan)
+            _dataset(eg, "ref", (lay.n_refbin_total, n_s, n_c, n_h), np.float32, 256, nan)
+            _dataset(eg, "alt", (lay.n_var_total, n_s, n_c, n_h), np.float32, 256, nan)
         os.replace(tmp, path)
         logger.info(
             f"Created {path}: {n_w} windows, {lay.n_var_total:,} variants "
@@ -451,13 +463,11 @@ class ShardStore:
         for seg in np.split(np.arange(len(rows)), breaks):
             a, b = int(rows[seg[0]]), int(rows[seg[-1]]) + 1
             self.hf["chromatin/alt"][a:b] = out.chromatin_alt[seg]
-            self.hf["chromatin/lfc"][a:b] = out.chromatin_lfc[seg]
             self.hf["embedding/alt"][a:b] = out.emb_alt[seg]
             if n_genes:
                 q0 = int(self.rna_row[a])
                 q1 = q0 + (b - a) * n_genes
                 self.hf["rna/alt"][q0:q1] = out.rna_alt[seg].reshape(-1, out.rna_alt.shape[-1])
-                self.hf["rna/lfc"][q0:q1] = out.rna_lfc[seg].reshape(-1, out.rna_lfc.shape[-1])
         self.hf.flush()
         for seg in np.split(np.arange(len(rows)), breaks):
             a, b = int(rows[seg[0]]), int(rows[seg[-1]]) + 1
@@ -489,10 +499,8 @@ class VariantResults:
     """Per-variant outputs for n variants of one window."""
 
     chromatin_alt: np.ndarray  # [n, T]
-    chromatin_lfc: np.ndarray  # [n, T]
-    emb_alt: np.ndarray  # [n, C, H]
+    emb_alt: np.ndarray  # [n, S, C, H]
     rna_alt: np.ndarray  # [n, G, C]
-    rna_lfc: np.ndarray  # [n, G, C]
 
 
 class VariantBuffer:
@@ -523,6 +531,7 @@ class VariantBuffer:
 @dataclass
 class RefState:
     chromatin: torch.Tensor  # [n_refbins, T]
+    embedding: torch.Tensor  # [n_refbins, S, C, H]
     rna: torch.Tensor  # [G, C]
 
 
@@ -552,7 +561,7 @@ class ProgressFile:
 
 
 class SaturationRunner:
-    """Turns windows of a shard into ref / alt / LFC summaries and embeddings."""
+    """Turns windows of a shard into ref / alt summaries and per-strand embeddings."""
 
     def __init__(
         self,
@@ -560,7 +569,6 @@ class SaturationRunner:
         plan: Plan,
         strand: str,
         batch_size: int,
-        pseudocount: float,
         flush_every: int,
     ) -> None:
         if batch_size < 1:
@@ -569,8 +577,8 @@ class SaturationRunner:
         self.plan = plan
         self.strand = strand
         self.batch_size = batch_size
-        self.pseudocount = pseudocount
         self.flush_every = flush_every
+        self.emb_strands = embedding_strands(strand)
         self.flank = int(plan.attrs["flank_bins"])
         self.window_size = engine.window_size
         dev = engine.device
@@ -588,7 +596,9 @@ class SaturationRunner:
 
     @property
     def output_shape(self) -> OutputShape:
-        return OutputShape(len(self.chromatin_tracks), len(self.celltypes), self.engine.celltype_hidden_dim)
+        return OutputShape(
+            len(self.chromatin_tracks), len(self.celltypes), self.engine.celltype_hidden_dim, len(self.emb_strands)
+        )
 
     # -- per-shard ----------------------------------------------------------
     def run_shard(self, store: ShardStore, progress: ProgressFile | None, desc: str) -> int:
@@ -645,7 +655,7 @@ class SaturationRunner:
             seqs = base.unsqueeze(0).repeat(bsz, 1, 1)
             if len(slots):
                 seqs[slots_t, seq_idx[vi]] = self.eye[alt_code[vi]]
-            pred, emb = eng.forward(seqs, self.strand)
+            pred, emb = eng.forward(seqs, self.strand, emb_per_strand=True)  # emb [B, S, L, C, H]
             assert emb is not None
 
             if batch[0] == -1:
@@ -653,14 +663,14 @@ class SaturationRunner:
                 store.write_window_ref(
                     wr,
                     ref_state.chromatin.cpu().numpy(),
-                    emb[0, first_bin: first_bin + n_refbins].cpu().numpy(),
+                    ref_state.embedding.cpu().numpy(),
                     ref_state.rna.cpu().numpy(),
                     n_exon_bins,
                 )
             if not len(slots):
                 continue
             assert ref_state is not None
-            out = self._alternates(pred[slots_t], emb[slots_t], var_bin[vi], first_bin, ref_state, exon_mask, plus_mask)
+            out = self._alternates(pred[slots_t], emb[slots_t], var_bin[vi], exon_mask, plus_mask)
             buf.add(rows[batch[slots]], VariantResults(**{k: v.cpu().numpy() for k, v in out.items()}))
             pbar.update(len(slots))
             if len(buf) >= self.flush_every:
@@ -709,10 +719,6 @@ class SaturationRunner:
         on_minus = torch.einsum("nlc,lg->ngc", pred[..., self.rna_dims_minus_gene], exon_mask)
         return torch.where(plus_mask.view(1, -1, 1), on_plus, on_minus)
 
-    def _lfc(self, alt: torch.Tensor, ref: torch.Tensor) -> torch.Tensor:
-        """log2((alt + pc) / (ref + pc)), via log1p for accuracy near zero."""
-        return torch.log1p((alt - ref) / (ref + self.pseudocount)) / LN2
-
     def _reference(
         self,
         pred_ref: torch.Tensor,
@@ -722,33 +728,28 @@ class SaturationRunner:
         exon_mask: torch.Tensor,
         plus_mask: torch.Tensor,
     ) -> RefState:
+        """pred_ref [n_window, D], emb_ref [S, n_window, C, H] -> reference summaries of one window."""
         dev = pred_ref.device
         bins = torch.arange(first_bin, first_bin + n_refbins, device=dev).unsqueeze(0)  # [1, R]
         chromatin = self._flank_sums(pred_ref[None][..., self.chrom_dims], bins)[0]  # [R, T]
+        embedding = emb_ref[:, first_bin: first_bin + n_refbins].transpose(0, 1)  # [R, S, C, H]
         rna = self._gene_sums(pred_ref[None], exon_mask, plus_mask)[0]  # [G, C]
-        return RefState(chromatin=chromatin, rna=rna)
+        return RefState(chromatin=chromatin, embedding=embedding, rna=rna)
 
     def _alternates(
         self,
         pred: torch.Tensor,
         emb: torch.Tensor,
         var_bin: torch.Tensor,
-        first_bin: int,
-        ref: RefState,
         exon_mask: torch.Tensor,
         plus_mask: torch.Tensor,
     ) -> dict[str, torch.Tensor]:
-        """pred [n, n_window, D], emb [n, n_window, C, H], var_bin [n] -> per-variant outputs."""
+        """pred [n, n_window, D], emb [n, S, n_window, C, H], var_bin [n] -> per-variant outputs."""
         n = pred.shape[0]
-        chrom_alt = self._flank_sums(pred[..., self.chrom_dims], var_bin.unsqueeze(1))[:, 0]  # [n, T]
-        chrom_ref = ref.chromatin[var_bin - first_bin]  # [n, T]
-        rna_alt = self._gene_sums(pred, exon_mask, plus_mask)  # [n, G, C]
         return {
-            "chromatin_alt": chrom_alt,
-            "chromatin_lfc": self._lfc(chrom_alt, chrom_ref),
-            "emb_alt": emb[torch.arange(n, device=emb.device), var_bin],  # [n, C, H]
-            "rna_alt": rna_alt,
-            "rna_lfc": self._lfc(rna_alt, ref.rna.unsqueeze(0)),
+            "chromatin_alt": self._flank_sums(pred[..., self.chrom_dims], var_bin.unsqueeze(1))[:, 0],  # [n, T]
+            "emb_alt": emb.transpose(1, 2)[torch.arange(n, device=emb.device), var_bin],  # [n, S, C, H]
+            "rna_alt": self._gene_sums(pred, exon_mask, plus_mask),  # [n, G, C]
         }
 
 
@@ -836,7 +837,6 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--batch_size", type=int, default=2,
                    help="Sequences per forward pass per strand (both strands: 2x this)")
     p.add_argument("--strand", choices=STRAND_CHOICES, default=STRAND_BOTH)
-    p.add_argument("--pseudocount", type=float, default=1.0)
     p.add_argument("--flush_every", type=int, default=512, help="Variants between saves")
     p.add_argument("--allow_tf32", action="store_true",
                    help="Allow TF32 convolutions/matmuls (faster on Ampere+, ~1e-3 relative error)")
@@ -929,8 +929,8 @@ def main() -> None:
             "checkpoint": str(Path(checkpoint).resolve()),
             "config": str(Path(config).resolve()),
             "strand": args.strand,
-            "pseudocount": args.pseudocount,
             "allow_tf32": args.allow_tf32,
+            "format_version": FORMAT_VERSION,
         })
 
     engine = EpiBrainEngine(
@@ -942,12 +942,12 @@ def main() -> None:
         if int(plan.attrs[key]) != value:
             raise SystemExit(f"Plan {key}={plan.attrs[key]} but model has {value}")
 
-    runner = SaturationRunner(engine, plan, args.strand, args.batch_size, args.pseudocount, args.flush_every)
+    runner = SaturationRunner(engine, plan, args.strand, args.batch_size, args.flush_every)
     attrs: dict[str, object] = {
         "plan": str(plan.path),
         "checkpoint": str(Path(checkpoint).resolve()),
         "strand": args.strand,
-        "pseudocount": args.pseudocount,
+        "embedding_strands": json.dumps(list(runner.emb_strands)),
         "flank_bins": runner.flank,
         "window_size": geom.window_size,
         "chromatin_tracks": json.dumps(runner.chromatin_tracks),
@@ -955,7 +955,7 @@ def main() -> None:
         "rna_strand_rule": json.dumps(RNA_MODALITY_FOR_GENE_STRAND),
         "allow_tf32": args.allow_tf32,
         "batch_size": args.batch_size,
-        "lfc": "log2((alt + pseudocount) / (ref + pseudocount)), untransformed scale",
+        "values": "untransformed model scale; predictions averaged over strands, embeddings per strand",
     }
     fasta = Fasta(engine.fasta_path)
 
